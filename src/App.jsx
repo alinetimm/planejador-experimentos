@@ -4,10 +4,11 @@ import {
   User, LogOut, Save, FolderOpen, RotateCcw, AlertTriangle, X, FileText,
   DownloadCloud, FunctionSquare, Pencil, ArrowLeft, LogIn, Users, Share2, Lock, Copy, CloudUpload, Menu,
   Megaphone, CalendarClock, ExternalLink, UserPlus, Loader2, Send, CheckCircle2, Circle,
+  Monitor, Cpu, Bot, Crosshair, ScanSearch,
 } from "lucide-react";
 import * as cloud from "./cloud";
 import { download, toCSV } from "./lib/stats";
-import { loadBlocos, saveBlocos, resetBlocos, novoItemVazio, novoBlocoVazio, ORDEM_SUGERIDA, RESPOSTAS, respostaDe, opcoesDe, CATEGORIAS, CATEGORIA_PADRAO, CATEGORIA_LEGADA_SEM_ID, categoriaMeta, EQUIPES, equipeMeta, equipeDaCategoria, FASES_MISSAO, novaLinhaPlanilha } from "./lib/requisitos";
+import { montarBiblioteca, ehBlocoPadrao, personalizacoesLocais, esquecerBibliotecaLocal, novoItemVazio, novoBlocoVazio, ORDEM_SUGERIDA, RESPOSTAS, respostaDe, opcoesDe, CATEGORIAS, CATEGORIA_PADRAO, CATEGORIA_LEGADA_SEM_ID, categoriaMeta, EQUIPES, equipeMeta, equipeDaCategoria, FASES_MISSAO, novaLinhaPlanilha } from "./lib/requisitos";
 import { camposFaltandoNoAviso, montarAviso, assinaturaDoAviso, lerListaDeMembros, DURACAO_PADRAO_MIN, FUSO } from "./lib/aviso";
 import AnalisarDados from "./AnalisarDados";
 import TesteVacuo from "./TesteVacuo";
@@ -19,7 +20,7 @@ import { VACUO_DEF, exigeTesteVacuo, migrarCategoria, statusEstanqueidade, queda
 // Data local: toISOString é UTC e, depois das 21h no Brasil, já devolve o dia seguinte.
 const today = () => { const d = new Date(); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`; };
 const META_DEF = { nome: "", descricao: "", responsavel: "", data: today(), horaInicio: "", duracaoMin: DURACAO_PADRAO_MIN, equipamento: "", local: "", orientacoes: "", notas: "", modoEnsaio: "os_dois", fases: [] };
-const ICONES_CATEGORIA = { Waves, Gauge, Rocket };
+const ICONES_CATEGORIA = { Waves, Gauge, Rocket, Monitor, Cpu, Bot, Crosshair, ScanSearch };
 const quandoFoi = (t) => { const d = t?.toDate ? t.toDate() : t instanceof Date ? t : null; return d ? d.toLocaleString("pt-BR", { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" }) : ""; };
 // Campos que o convite exige: [rótulo de camposFaltandoNoAviso, id do campo na tela].
 const CAMPOS_CONVITE = [["nome do experimento", "campo-nome-experimento"], ["o que vai ser feito", "campo-descricao"], ["local", "campo-local"], ["data", "campo-data"], ["hora de início", "campo-hora"]];
@@ -95,13 +96,23 @@ export default function App() {
   const [saveTitle, setSaveTitle] = useState("");
   const [showAnalise, setShowAnalise] = useState(false);
   const [toast, setToast] = useState("");
+  const [online, setOnline] = useState(() => navigator.onLine);
+  useEffect(() => {
+    const on = () => setOnline(true), off = () => setOnline(false);
+    window.addEventListener("online", on); window.addEventListener("offline", off);
+    return () => { window.removeEventListener("online", on); window.removeEventListener("offline", off); };
+  }, []);
   const [deferred, setDeferred] = useState(null);
 
   const [step, setStep] = useState(1);
   const [meta, setMeta] = useState({ ...META_DEF });
   const [categoriaAtiva, setCategoriaAtiva] = useState(CATEGORIA_PADRAO);
 
-  const [blocos, setBlocos] = useState(() => loadBlocos());
+  // Biblioteca do time: padrão do código + edições do time no Firestore (biblioteca/).
+  const [docsBiblioteca, setDocsBiblioteca] = useState([]);
+  const blocos = useMemo(() => montarBiblioteca(docsBiblioteca), [docsBiblioteca]);
+  const [itensSnapshot, setItensSnapshot] = useState([]);
+  const [locaisPendentes, setLocaisPendentes] = useState(() => personalizacoesLocais());
   const [selecionados, setSelecionados] = useState(() => new Set());
   const [ensaioRows, setEnsaioRows] = useState([]);
   const [sessaoValores, setSessaoValores] = useState({});
@@ -117,9 +128,11 @@ export default function App() {
   const [itemDraft, setItemDraft] = useState(null);
   const [blocoDraft, setBlocoDraft] = useState(null);
 
-  useEffect(() => { saveBlocos(blocos); }, [blocos]);
 
-  const bundle = () => ({ meta, categoria: categoriaAtiva, selecionados: [...selecionados], ensaioRows, sessaoValores, testeVacuo });
+  // itensSnapshot: cópia dos itens marcados como estavam ao salvar. Se a biblioteca
+  // do time mudar depois (item editado ou apagado), o experimento continua íntegro.
+  const bundle = () => ({ meta, categoria: categoriaAtiva, selecionados: [...selecionados], ensaioRows, sessaoValores, testeVacuo,
+    itensSnapshot: selectedFlat.map(({ blocoId, blocoTitulo, blocoFonte, ...item }) => ({ blocoId, blocoTitulo, blocoFonte, item })) });
   const applyBundle = (b) => {
     setMeta(b?.meta ? { ...META_DEF, ...b.meta } : { ...META_DEF });
     // migrarCategoria mantém compatíveis os bundles salvos antes da renomeação.
@@ -128,6 +141,7 @@ export default function App() {
     setEnsaioRows(b?.ensaioRows || []);
     setSessaoValores(b?.sessaoValores || {});
     setTesteVacuo({ ...VACUO_DEF, ...(b?.testeVacuo || {}) });
+    setItensSnapshot(Array.isArray(b?.itensSnapshot) ? b.itensSnapshot : []);
     setPendentes({ fotos: [], logs: [] });
   };
   const toastTimer = useRef(null);
@@ -153,6 +167,10 @@ export default function App() {
     const unsub = cloud.watchExperiments(setCloudList);
     cloud.listProfiles().then(setProfilesList).catch(() => {});
     return unsub;
+  }, [currentUser]);
+  useEffect(() => {
+    if (!currentUser) { setDocsBiblioteca([]); return; }
+    return cloud.watchBiblioteca(setDocsBiblioteca, () => flash("Não foi possível carregar a biblioteca do time; usando o padrão", 5000));
   }, [currentUser]);
   // Assina de novo quando a pessoa vira gestora: um listener recusado pelas regras não volta sozinho.
   useEffect(() => {
@@ -186,10 +204,10 @@ export default function App() {
     setBusy(true);
     try {
       const b = bundle();
-      const id = await cloud.saveExperiment({ id: currentExp?.id, title: t, modo: categoriaAtiva, kind: "protocolo", responsavel: meta.responsavel || "", data: meta.data || "", resumoModo: resumoModoFases(categoriaAtiva, meta), equipe: equipeDaCategoria(categoriaAtiva), horaInicio: meta.horaInicio || "", local: (meta.local || "").trim(), bundle: { ...b, meta: { ...b.meta, nome: t } } });
+      const { id, pendente } = await cloud.saveExperiment({ id: currentExp?.id, title: t, modo: categoriaAtiva, kind: "protocolo", responsavel: meta.responsavel || "", data: meta.data || "", resumoModo: resumoModoFases(categoriaAtiva, meta), equipe: equipeDaCategoria(categoriaAtiva), horaInicio: meta.horaInicio || "", local: (meta.local || "").trim(), bundle: { ...b, meta: { ...b.meta, nome: t } } });
       setCurrentExp(prev => ({ id, title: t, ownerId: prev?.ownerId || currentUser.uid, ownerName: prev?.ownerName || currentUser.name, editors: prev?.editors || [], folhaPdf: prev?.id === id ? prev.folhaPdf : undefined, aviso: prev?.id === id ? prev.aviso : undefined }));
-      flash("Salvo na nuvem");
-      return { id, title: t };
+      flash(pendente ? "Salvo no aparelho — sobe para a nuvem sozinho quando a conexão voltar" : "Salvo na nuvem", pendente ? 5000 : 2200);
+      return { id, title: t, pendente };
     } catch { flash("Não foi possível salvar (sem permissão?)"); return null; }
     finally { setBusy(false); setShowSaveDlg(false); setSaveTitle(""); }
   };
@@ -239,6 +257,7 @@ export default function App() {
     responsavel: meta.responsavel, quemPublicou: currentUser?.name, link: window.location.origin,
   });
   const abrirAviso = () => {
+    if (!online) { flash("O convite precisa de internet. Salve agora e envie quando a conexão voltar.", 5000); return; }
     if (camposFaltando.length) {
       flash(`Para enviar o convite, preencha: ${camposFaltando.join(", ")}`, 5000);
       const id = CAMPOS_CONVITE.find(([r]) => camposFaltando.includes(r))?.[1];
@@ -321,20 +340,23 @@ export default function App() {
   const openNewItem = (blocoId) => setItemDraft({ blocoId, itemId: null, titulo: "", simples: "", gera: "", porque: "", captura: "valor", unidade: "", escopo: "ensaio", modos: [], resposta: "verificacao", opcoes: [] });
   const openEditItem = (blocoId, item) => setItemDraft({ blocoId, itemId: item.id, modos: [], ...item, resposta: respostaDe(item), opcoes: opcoesDe(item) });
   const toggleModoDraft = (modo) => setItemDraft(d => { const cur = d.modos || []; return { ...d, modos: cur.includes(modo) ? cur.filter(m => m !== modo) : [...cur, modo] }; });
+  // Toda edição grava o bloco inteiro na nuvem; a lista se atualiza pelo onSnapshot
+  // (na hora, mesmo antes do servidor confirmar).
+  const podeEditarBiblioteca = gestorMembros || membros.some(m => m.email === (currentUser?.email || "").toLowerCase());
+  const gravarBloco = (bloco, opcoes) => cloud.salvarBloco(bloco, opcoes).catch(e => flash(e?.code === "permission-denied" ? "Só membros do projeto podem editar a biblioteca" : "Não foi possível salvar na biblioteca", 5000));
   const saveItemDraft = () => {
     if (!itemDraft.titulo.trim()) { flash("Dê um título ao requisito"); return; }
     const { blocoId, itemId, ...campos } = itemDraft;
-    setBlocos(bs => bs.map(b => {
-      if (b.id !== blocoId) return b;
-      if (itemId) return { ...b, itens: b.itens.map(i => i.id === itemId ? { ...i, ...campos } : i) };
-      const novo = { ...novoItemVazio(), ...campos };
-      return { ...b, itens: [...b.itens, novo] };
-    }));
+    const b = blocos.find(x => x.id === blocoId);
+    if (!b) { setItemDraft(null); return; }
+    const itens = itemId ? b.itens.map(i => i.id === itemId ? { ...i, ...campos } : i) : [...b.itens, { ...novoItemVazio(), ...campos }];
+    gravarBloco({ ...b, itens });
     setItemDraft(null);
   };
   const removeItem = (blocoId, itemId) => {
-    if (!window.confirm("Remover este requisito da biblioteca?")) return;
-    setBlocos(bs => bs.map(b => b.id === blocoId ? { ...b, itens: b.itens.filter(i => i.id !== itemId) } : b));
+    if (!window.confirm("Remover este requisito da biblioteca do time? Ele some para todos.")) return;
+    const b = blocos.find(x => x.id === blocoId);
+    if (b) gravarBloco({ ...b, itens: b.itens.filter(i => i.id !== itemId) });
     setSelecionados(s => { const n = new Set(s); n.delete(itemId); return n; });
   };
 
@@ -342,26 +364,70 @@ export default function App() {
   const openEditBloco = (bloco) => setBlocoDraft({ id: bloco.id, titulo: bloco.titulo, resumo: bloco.resumo || "", fonte: bloco.fonte || "" });
   const saveBlocoDraft = () => {
     if (!blocoDraft.titulo.trim()) { flash("Dê um título ao bloco"); return; }
-    if (blocoDraft.id) setBlocos(bs => bs.map(b => b.id === blocoDraft.id ? { ...b, titulo: blocoDraft.titulo, resumo: blocoDraft.resumo, fonte: blocoDraft.fonte } : b));
-    else setBlocos(bs => [...bs, { ...novoBlocoVazio(categoriaAtiva), titulo: blocoDraft.titulo, resumo: blocoDraft.resumo, fonte: blocoDraft.fonte }]);
+    const campos = { titulo: blocoDraft.titulo, resumo: blocoDraft.resumo, fonte: blocoDraft.fonte };
+    const b = blocoDraft.id && blocos.find(x => x.id === blocoDraft.id);
+    if (b) gravarBloco({ ...b, ...campos });
+    else gravarBloco({ ...novoBlocoVazio(categoriaAtiva), ...campos }, { novo: true });
     setBlocoDraft(null);
   };
   const removeBloco = (blocoId) => {
-    if (!window.confirm("Remover este bloco inteiro da biblioteca?")) return;
+    if (!window.confirm("Remover este bloco inteiro da biblioteca do time? Ele some para todos.")) return;
     const bloco = blocos.find(b => b.id === blocoId);
-    setBlocos(bs => bs.filter(b => b.id !== blocoId));
+    cloud.removerBloco(blocoId, ehBlocoPadrao(blocoId)).catch(() => flash("Só membros do projeto podem editar a biblioteca", 5000));
     setSelecionados(s => { const n = new Set(s); (bloco?.itens || []).forEach(i => n.delete(i.id)); return n; });
   };
-  const restaurarPadrao = () => { if (!window.confirm("Restaurar a biblioteca de requisitos para o padrão? Seus itens e blocos personalizados serão perdidos.")) return; setBlocos(resetBlocos()); flash("Biblioteca restaurada"); };
+  const restaurarPadrao = async () => {
+    if (!window.confirm("Restaurar os blocos padrão para o que vem no app? Edições e remoções feitas pelo time nesses blocos se perdem, para todos. Blocos criados pelo time continuam.")) return;
+    try { await cloud.restaurarBlocosPadrao(montarBiblioteca([]).map(b => b.id)); flash("Blocos padrão restaurados"); }
+    catch { flash("Só gestores podem restaurar o padrão", 5000); }
+  };
+  // Migração: itens que alguém personalizou quando a biblioteca ficava só no navegador.
+  const enviarLocaisParaTime = async () => {
+    const p = locaisPendentes;
+    if (!p) return;
+    try {
+      for (const b of p.blocosNovos) await cloud.salvarBloco(b, { novo: true });
+      for (const { blocoId, itens } of p.itensNovos) {
+        const atual = blocos.find(b => b.id === blocoId);
+        if (!atual) continue;
+        const faltam = itens.filter(i => !atual.itens.some(x => x.id === i.id));
+        if (faltam.length) await cloud.salvarBloco({ ...atual, itens: [...atual.itens, ...faltam] });
+      }
+      esquecerBibliotecaLocal(); setLocaisPendentes(null);
+      flash(`${p.total} itens enviados para a biblioteca do time`);
+    } catch (e) { flash(e?.code === "permission-denied" ? "Só membros do projeto podem editar a biblioteca" : "Não foi possível enviar", 5000); }
+  };
+  const descartarLocais = () => {
+    if (!window.confirm("Descartar os itens personalizados guardados só neste navegador?")) return;
+    esquecerBibliotecaLocal(); setLocaisPendentes(null);
+  };
 
   // ── Plano gerado a partir do que foi marcado, sempre restrito à categoria ativa ──
   const meiosAtivos = meiosAtivosDe(categoriaAtiva, meta);
-  const blocosAtivos = useMemo(() => blocos.filter(b => (b.categoria || CATEGORIA_LEGADA_SEM_ID) === categoriaAtiva)
-    .map(b => ({ ...b, itens: b.itens.filter(i => itemAplicaAosMeios(i, meiosAtivos)) })), [blocos, categoriaAtiva, meiosAtivos.join(",")]);
+  // Itens marcados neste experimento que não existem mais na biblioteca voltam a
+  // partir da cópia salva: no bloco de origem, se ele ainda existe, ou num bloco
+  // "virtual" (só leitura na biblioteca) com o nome que tinha.
+  const blocosDoExperimento = useMemo(() => {
+    const existentes = new Set(blocos.flatMap(b => b.itens.map(i => i.id)));
+    const faltando = itensSnapshot.filter(x => x?.item?.id && selecionados.has(x.item.id) && !existentes.has(x.item.id));
+    if (!faltando.length) return blocos;
+    const extras = new Map();
+    const resultado = blocos.map(b => {
+      const meus = faltando.filter(x => x.blocoId === b.id).map(x => x.item);
+      return meus.length ? { ...b, itens: [...b.itens, ...meus] } : b;
+    });
+    faltando.filter(x => !blocos.some(b => b.id === x.blocoId)).forEach(x => {
+      if (!extras.has(x.blocoId)) extras.set(x.blocoId, { id: x.blocoId, titulo: `${x.blocoTitulo || "Itens"} (cópia deste experimento)`, fonte: x.blocoFonte, resumo: "Bloco que não existe mais na biblioteca do time; os itens vêm da cópia salva com o experimento.", categoria: categoriaAtiva, virtual: true, itens: [] });
+      extras.get(x.blocoId).itens.push(x.item);
+    });
+    return [...resultado, ...extras.values()];
+  }, [blocos, itensSnapshot, selecionados, categoriaAtiva]);
+  const blocosAtivos = useMemo(() => blocosDoExperimento.filter(b => (b.categoria || CATEGORIA_LEGADA_SEM_ID) === categoriaAtiva)
+    .map(b => ({ ...b, itens: b.itens.filter(i => itemAplicaAosMeios(i, meiosAtivos)) })), [blocosDoExperimento, categoriaAtiva, meiosAtivos.join(",")]);
   const selectedFlat = useMemo(() => blocosAtivos.flatMap(b => b.itens.filter(i => selecionados.has(i.id)).map(i => ({ ...i, blocoId: b.id, blocoTitulo: b.titulo, blocoFonte: b.fonte }))), [blocosAtivos, selecionados]);
   const sessaoItems = selectedFlat.filter(i => i.escopo === "sessao");
   const ensaioItems = selectedFlat.filter(i => i.escopo === "ensaio");
-  const blocosComSelecao = blocos.filter(b => selectedFlat.some(i => i.blocoId === b.id));
+  const blocosComSelecao = blocosDoExperimento.filter(b => selectedFlat.some(i => i.blocoId === b.id));
 
   const itemVerificado = (item) => { const v = sessaoValores[item.id] || {}; const r = respostaDe(item); return (r === "valor" || r === "texto" || r === "hora" || r === "data") ? !!(v.valor && v.valor.trim()) : !!v.resultado; };
   const corPilula = (opcao, ativo) => {
@@ -489,7 +555,7 @@ export default function App() {
     </div>
   );
 
-  if (showAnalise) return <AnalisarDados onClose={() => setShowAnalise(false)} dadosIniciais={ensaioItems.length && ensaioRows.length ? { headers: ensaioItems.map(i => i.titulo), rows: ensaioRows.map(r => Object.fromEntries(ensaioItems.map(i => [i.titulo, r[i.id] ?? ""]))) } : null} />;
+  if (showAnalise) return <AnalisarDados blocos={blocos} onClose={() => setShowAnalise(false)} dadosIniciais={ensaioItems.length && ensaioRows.length ? { headers: ensaioItems.map(i => i.titulo), rows: ensaioRows.map(r => Object.fromEntries(ensaioItems.map(i => [i.titulo, r[i.id] ?? ""]))) } : null} />;
 
   // LOGIN
   if (!currentUser) {
@@ -530,6 +596,7 @@ export default function App() {
       </header>
 
       <main className="w-full flex-1 max-w-6xl mx-auto px-4 py-6">
+        {!online && (<div className="mb-4 flex items-center gap-2 bg-slate-800 text-white rounded-lg px-3 py-2 text-sm"><CloudUpload size={15} className="shrink-0 opacity-70" /> Sem conexão. Pode preencher e salvar normalmente: fica guardado no aparelho e sobe sozinho quando a internet voltar. Convite e envio ao Drive precisam de conexão.</div>)}
         {readOnly && (<div className="mb-4 flex items-center gap-2 bg-amber-50 border border-amber-200 text-amber-800 rounded-lg px-3 py-2 text-sm"><Lock size={15} className="shrink-0" /> Somente leitura — você não é dono nem editor deste experimento. As alterações não serão salvas.</div>)}
 
         {/* ETAPA 1 — SOBRE: configuração do ensaio e montagem do checklist */}
@@ -644,11 +711,20 @@ export default function App() {
             <div className="flex items-center justify-between gap-2 flex-wrap mb-1">
               <h2 className="text-sm font-semibold text-slate-500 uppercase tracking-wide flex items-center gap-1.5"><ClipboardList size={15} className="text-blue-700" /> Montar o checklist</h2>
               <div className="flex items-center gap-2 flex-wrap">
-                <button onClick={() => setLibEditMode(v => !v)} className={`text-sm px-3 py-1.5 rounded-lg font-medium flex items-center gap-1.5 ${libEditMode ? "bg-blue-700 text-white" : "bg-white border border-slate-200 text-slate-600"}`}><Pencil size={14} /> {libEditMode ? "Concluir edição" : "Editar biblioteca"}</button>
-                {libEditMode && <button onClick={restaurarPadrao} className="text-sm px-3 py-1.5 rounded-lg font-medium bg-white border border-slate-200 text-slate-600 flex items-center gap-1.5"><RotateCcw size={14} /> Restaurar padrão</button>}
+                {podeEditarBiblioteca && <button onClick={() => setLibEditMode(v => !v)} className={`text-sm px-3 py-1.5 rounded-lg font-medium flex items-center gap-1.5 ${libEditMode ? "bg-blue-700 text-white" : "bg-white border border-slate-200 text-slate-600"}`}><Pencil size={14} /> {libEditMode ? "Concluir edição" : "Editar biblioteca"}</button>}
+                {libEditMode && gestorMembros && <button onClick={restaurarPadrao} className="text-sm px-3 py-1.5 rounded-lg font-medium bg-white border border-slate-200 text-slate-600 flex items-center gap-1.5"><RotateCcw size={14} /> Restaurar padrão</button>}
               </div>
             </div>
             <p className="text-xs text-slate-500 mb-3">Marque o que vai entrar no checklist deste experimento — você preenche os resultados na etapa Experimento, durante o ensaio. Toque no "?" de um item para ver a explicação; dentro dela, "detalhe técnico" mostra o rigor por trás.</p>
+            {locaisPendentes && podeEditarBiblioteca && (
+              <div className="mb-3 bg-amber-50 border border-amber-200 rounded-xl px-3 py-2.5 text-sm text-amber-900 flex flex-wrap items-center gap-2">
+                <AlertTriangle size={16} className="shrink-0" />
+                <span className="flex-1 min-w-[14rem]">Este navegador tem <b>{locaisPendentes.total} {locaisPendentes.total === 1 ? "item personalizado" : "itens personalizados"}</b> da biblioteca antiga, que o resto do time não vê.</span>
+                <button onClick={enviarLocaisParaTime} className="text-xs font-semibold bg-amber-600 hover:bg-amber-700 text-white rounded-lg px-3 py-1.5">Enviar para a biblioteca do time</button>
+                <button onClick={descartarLocais} className="text-xs font-medium text-amber-800 hover:underline">Descartar</button>
+              </div>
+            )}
+            {libEditMode && <p className="mb-3 text-xs bg-blue-50 border border-blue-100 text-blue-900 rounded-lg px-3 py-2">A biblioteca é do time: o que você mudar aqui aparece para todos os membros.</p>}
             <div className="space-y-3">
               {blocosAtivos.map((bloco, idx) => {
                 const ids = bloco.itens.map(i => i.id);
@@ -668,7 +744,7 @@ export default function App() {
                     </button>
                     <div className="flex items-center gap-1 shrink-0">
                       {ids.length > 0 && <button onClick={e => { e.stopPropagation(); toggleBlocoInteiro(bloco); }} className="text-[11px] font-medium text-blue-700 hover:text-blue-900 px-1.5 py-1 whitespace-nowrap">{todos ? "desmarcar tudo" : "marcar tudo"}</button>}
-                      {libEditMode && <><button onClick={() => openEditBloco(bloco)} className="text-slate-400 hover:text-blue-600 p-1"><Pencil size={14} /></button><button onClick={() => removeBloco(bloco.id)} className="text-slate-400 hover:text-rose-500 p-1"><Trash2 size={14} /></button></>}
+                      {libEditMode && !bloco.virtual && <><button onClick={() => openEditBloco(bloco)} className="text-slate-400 hover:text-blue-600 p-1"><Pencil size={14} /></button><button onClick={() => removeBloco(bloco.id)} className="text-slate-400 hover:text-rose-500 p-1"><Trash2 size={14} /></button></>}
                     </div>
                   </div>
                   {aberto && (<div className="mt-2 space-y-1.5 pl-6">
@@ -680,10 +756,10 @@ export default function App() {
                         onClickRow={() => toggleItem(item.id)}
                         className={marcado ? "border-blue-300 bg-blue-50/50" : "border-slate-100 hover:border-slate-200"}
                         left={<input type="checkbox" checked={marcado} onChange={() => toggleItem(item.id)} onClick={e => e.stopPropagation()} className="shrink-0" />}
-                        right={libEditMode && <div onClick={e => e.stopPropagation()} className="flex gap-1 shrink-0"><button onClick={() => openEditItem(bloco.id, item)} className="text-slate-400 hover:text-blue-600 p-1"><Pencil size={13} /></button><button onClick={() => removeItem(bloco.id, item.id)} className="text-slate-400 hover:text-rose-500 p-1"><Trash2 size={13} /></button></div>}
+                        right={libEditMode && !bloco.virtual && <div onClick={e => e.stopPropagation()} className="flex gap-1 shrink-0"><button onClick={() => openEditItem(bloco.id, item)} className="text-slate-400 hover:text-blue-600 p-1"><Pencil size={13} /></button><button onClick={() => removeItem(bloco.id, item.id)} className="text-slate-400 hover:text-rose-500 p-1"><Trash2 size={13} /></button></div>}
                       />);
                     })}
-                    {libEditMode && <button onClick={() => openNewItem(bloco.id)} className="text-xs text-blue-700 font-medium flex items-center gap-1 mt-1"><Plus size={13} /> Novo requisito neste bloco</button>}
+                    {libEditMode && !bloco.virtual && <button onClick={() => openNewItem(bloco.id)} className="text-xs text-blue-700 font-medium flex items-center gap-1 mt-1"><Plus size={13} /> Novo requisito neste bloco</button>}
                   </div>)}
                 </div>);
               })}

@@ -91,6 +91,30 @@ Configuração, uma vez:
 4. **Publicar as regras** (`firebase deploy --only firestore:rules`): a lista só é lida por
    quem está nela ou é gestor. Quem publica o aviso precisa estar na lista.
 
+## 2c. Biblioteca do time, modo offline e análise
+
+- **Biblioteca compartilhada.** Os blocos e itens do checklist vêm do código (padrão) mais
+  as edições do time em `biblioteca/` no Firestore. Membros e gestores editam (em
+  *Editar biblioteca*), e a mudança aparece para todos; só gestores usam *Restaurar padrão*.
+  Quem tinha itens personalizados no navegador vê um aviso para enviá-los ao time.
+  Cada experimento salvo guarda uma cópia dos itens marcados (`bundle.itensSnapshot`):
+  se o item for editado ou apagado da biblioteca depois, o experimento continua íntegro.
+- **Offline.** O app é um PWA (instalável, abre sem internet) e o Firestore usa cache local
+  persistente. Sem conexão dá para preencher e salvar: fica no aparelho e sobe sozinho quando
+  a internet voltar. Convite e envio ao Drive precisam de conexão.
+- **Equipes.** Autonomia (SIL, HIL, Autonomia em campo) e Inspeção e monitoramento
+  (Calibração de sensores, Missão de inspeção) têm checklists próprios, em
+  `src/lib/requisitosAutonomiaInspecao.js`, com as normas de referência no cabeçalho.
+- **Analisar dados** (menu) tem três abas: *Painel do time* (ensaios por mês, itens que mais
+  falham, teste de vácuo, próximos ensaios — lido dos experimentos salvos), *Curvas da
+  bancada* (até 3 CSVs: empuxo, potência, eficiência e RPM × throttle, com ajuste de 2º grau)
+  e *Comparar grupos* (ANOVA / Kruskal–Wallis / qui-quadrado, como antes).
+
+Depois de atualizar o código, publique as regras de novo (incluem `biblioteca/`):
+```bash
+npx firebase-tools deploy --only firestore:rules --project hydrone-6ca76
+```
+
 ## 3. Schema
 
 ### `experiments/{id}`

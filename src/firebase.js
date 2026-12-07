@@ -1,6 +1,6 @@
 // Inicialização do Firebase — fonte única de db / auth.
 import { initializeApp } from "firebase/app";
-import { getFirestore } from "firebase/firestore";
+import { initializeFirestore, persistentLocalCache, persistentMultipleTabManager } from "firebase/firestore";
 import { getAuth } from "firebase/auth";
 import { getAnalytics, isSupported } from "firebase/analytics";
 
@@ -15,7 +15,12 @@ const firebaseConfig = {
 };
 
 const app = initializeApp(firebaseConfig);
-const db = getFirestore(app);
+// Cache local persistente (IndexedDB): o que já foi aberto continua legível sem
+// internet, e o que for salvo offline fica na fila e sobe sozinho quando a conexão
+// voltar. O gerenciador de várias abas deixa o app aberto em mais de uma aba.
+const db = initializeFirestore(app, {
+  localCache: persistentLocalCache({ tabManager: persistentMultipleTabManager() }),
+});
 const auth = getAuth(app);
 
 // Analytics é opcional e quebra em ambientes sem suporte (SSR, alguns navegadores).

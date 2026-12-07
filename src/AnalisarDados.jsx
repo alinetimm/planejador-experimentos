@@ -2,13 +2,19 @@ import { useState, useMemo } from "react";
 import { BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip, ErrorBar, ResponsiveContainer, ScatterChart, Scatter, Legend, ReferenceLine } from "recharts";
 import { ArrowLeft, Upload, Sigma, Info, FunctionSquare } from "lucide-react";
 import { mean, std, median, oneWayAnova, kruskalWallis, chiSquareTest } from "./lib/stats";
+import PainelTime from "./PainelTime";
+import AnaliseBancada from "./AnaliseBancada";
+
+const ABAS = [["painel", "Painel do time"], ["bancada", "Curvas da bancada"], ["estatistica", "Comparar grupos (estatística)"]];
 
 const PALETTE = ["#1d4ed8", "#2563eb", "#0891b2", "#7c3aed", "#db2777", "#ea580c"];
 
 // Ferramenta opcional de análise estatística — fora do fluxo principal do protocolo.
 // Recebe qualquer tabela (colada, importada de CSV, ou a planilha de campo do experimento
 // aberto) e deixa a pessoa escolher o que comparar.
-export default function AnalisarDados({ onClose, dadosIniciais }) {
+export default function AnalisarDados({ onClose, dadosIniciais, blocos = [] }) {
+  // Com a planilha do experimento aberto, começa na estatística; senão, no painel.
+  const [aba, setAba] = useState(dadosIniciais ? "estatistica" : "painel");
   const [rows, setRows] = useState(dadosIniciais?.rows || []);
   const [headers, setHeaders] = useState(dadosIniciais?.headers || []);
   const [loadErr, setLoadErr] = useState("");
@@ -69,12 +75,21 @@ export default function AnalisarDados({ onClose, dadosIniciais }) {
     <div className="fixed inset-0 bg-slate-50 z-50 overflow-auto text-slate-800" style={{ fontFamily: "ui-sans-serif, system-ui, sans-serif" }}>
       <header className="bg-gradient-to-r from-slate-900 via-blue-900 to-blue-800 text-white sticky top-0 z-10">
         <div className="max-w-4xl mx-auto px-4 py-4 flex items-center justify-between gap-3">
-          <div className="flex items-center gap-2"><FunctionSquare size={20} /><div><h1 className="text-lg font-bold leading-tight">Analisar dados</h1><p className="text-xs text-blue-100">Ferramenta opcional, fora do protocolo</p></div></div>
+          <div className="flex items-center gap-2"><FunctionSquare size={20} /><div><h1 className="text-lg font-bold leading-tight">Analisar dados</h1><p className="text-xs text-blue-100">Painel do time, bancada e estatística</p></div></div>
           <button onClick={onClose} className="bg-white/15 hover:bg-white/25 rounded-lg px-3 py-2 text-sm flex items-center gap-1.5"><ArrowLeft size={14} /> Voltar ao protocolo</button>
         </div>
       </header>
 
-      <main className="max-w-4xl mx-auto px-4 py-6 space-y-6">
+      <main className="max-w-5xl mx-auto px-4 py-6 space-y-6">
+        <nav aria-label="Tipo de análise" className="flex flex-wrap gap-1.5 bg-white border border-slate-200 rounded-xl p-1">
+          {ABAS.map(([id, rotulo]) => (
+            <button key={id} onClick={() => setAba(id)} aria-current={aba === id ? "page" : undefined}
+              className={`flex-1 min-w-[9rem] text-sm font-medium px-3 py-2 rounded-lg transition ${aba === id ? "bg-blue-700 text-white shadow" : "text-slate-600 hover:bg-slate-100"}`}>{rotulo}</button>
+          ))}
+        </nav>
+        {aba === "painel" && <PainelTime blocos={blocos} />}
+        {aba === "bancada" && <AnaliseBancada />}
+        {aba === "estatistica" && (<>
         <section className="bg-white rounded-xl border border-slate-200 p-4">
           <h2 className="text-sm font-semibold text-slate-500 uppercase tracking-wide mb-2">Dados</h2>
           <p className="text-xs text-slate-500 mb-3">Cole uma tabela, importe um CSV, ou use a planilha de campo de um experimento salvo.</p>
@@ -118,6 +133,7 @@ export default function AnalisarDados({ onClose, dadosIniciais }) {
             <div className="grid sm:grid-cols-2 gap-4 mb-3"><div><label className="text-xs font-semibold text-slate-500 uppercase">Coluna X (ex.: previsto)</label><select value={predX} onChange={e => setPredX(e.target.value)} className="w-full mt-1 px-3 py-2 text-sm border border-slate-200 rounded bg-white"><option value="">—</option>{numericCols.map(h => <option key={h}>{h}</option>)}</select></div><div><label className="text-xs font-semibold text-slate-500 uppercase">Coluna Y (ex.: medido)</label><select value={predY} onChange={e => setPredY(e.target.value)} className="w-full mt-1 px-3 py-2 text-sm border border-slate-200 rounded bg-white"><option value="">—</option>{numericCols.map(h => <option key={h}>{h}</option>)}</select></div></div>
             {predData ? (<div><div className="flex gap-4 text-sm px-1 pb-2"><span>R² = <b className="text-blue-800">{predData.r2.toFixed(4)}</b></span><span>RMSE = <b className="text-blue-800">{predData.rmse.toFixed(4)}</b></span></div><ResponsiveContainer width="100%" height={300}><ScatterChart margin={{ top: 10, right: 20, left: 0, bottom: 0 }}><CartesianGrid strokeDasharray="3 3" stroke="#e2e8f0" /><XAxis type="number" dataKey="x" name={predX} tick={{ fontSize: 11 }} /><YAxis type="number" dataKey="y" name={predY} tick={{ fontSize: 11 }} /><Tooltip cursor={{ strokeDasharray: "3 3" }} formatter={v => v.toFixed(3)} /><Scatter data={predData.pts} fill="#2563eb" /><Scatter data={predData.line} line={{ stroke: "#94a3b8", strokeDasharray: "5 5" }} shape={() => null} /></ScatterChart></ResponsiveContainer><p className="text-xs text-slate-500 px-1 pb-1">Linha tracejada = identidade (X = Y). Quanto mais perto, melhor a concordância.</p></div>) : <p className="text-sm text-slate-500">Escolha duas colunas numéricas para ver o gráfico.</p>}
           </section>
+        </>)}
         </>)}
       </main>
     </div>

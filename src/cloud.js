@@ -123,6 +123,16 @@ export function watchExperiments(callback) {
     (qs) => callback(qs.docs.map(expSummary)));
 }
 
+/** Todos os experimentos com o bundle parseado — para o painel do time. */
+export async function listarExperimentosCompletos() {
+  const qs = await getDocs(expCol());
+  return qs.docs.map((d) => {
+    let bundle = null;
+    try { bundle = d.data().bundleJson ? JSON.parse(d.data().bundleJson) : null; } catch { bundle = null; }
+    return { ...expSummary(d), bundle };
+  });
+}
+
 // Carrega o experimento completo e devolve o bundle já parseado.
 export async function getExperiment(id) {
   const snap = await getDoc(doc(db, "experiments", id));
@@ -138,6 +148,18 @@ export async function getExperiment(id) {
 // title/modo/kind ficam no topo do doc para alimentar a lista sem baixar o bundle inteiro.
 // `testeVacuo` é gravado DESNORMALIZADO (números, não strings) além de dentro do
 // bundle, para consultas por vazamento sem abrir o bundle.
+// Sem conexão, a promessa de escrita do Firestore só resolve quando o servidor
+// confirma — o que pode levar horas no campo. A escrita já está gravada no cache
+// local e na fila; depois de alguns segundos tratamos como "salvo no aparelho".
+const ESPERA_SERVIDOR_MS = 4000;
+async function gravarSemTravar(promessa) {
+  let pendente = false;
+  promessa.catch(() => {});   // erro depois do timeout não pode virar "unhandled"
+  await Promise.race([promessa, new Promise(r => setTimeout(() => { pendente = true; r(); }, ESPERA_SERVIDOR_MS))]);
+  return pendente;
+}
+
+/** Devolve { id, pendente }: pendente = salvo só no aparelho, aguardando conexão. */
 export async function saveExperiment({ id, title, modo, kind, responsavel, data, resumoModo, bundle, equipe, horaInicio, local }) {
   const bundleJson = JSON.stringify(bundle ?? {});
   const vacuo = normalizarVacuo(bundle?.testeVacuo);
@@ -149,19 +171,22 @@ export async function saveExperiment({ id, title, modo, kind, responsavel, data,
     updatedAt: serverTimestamp(),
   };
   if (id) {
-    await updateDoc(doc(db, "experiments", id), campos);
-    return id;
+    const pendente = await gravarSemTravar(updateDoc(doc(db, "experiments", id), campos));
+    return { id, pendente };
   }
   const u = auth.currentUser;
-  const profile = u ? await getProfile(u.uid) : null;
-  const refd = await addDoc(expCol(), {
+  let profile = null;
+  try { profile = u ? await Promise.race([getProfile(u.uid), new Promise(r => setTimeout(() => r(null), 1500))]) : null; } catch { /* offline sem cache */ }
+  // Id gerado no aparelho: o experimento já tem endereço mesmo antes de subir.
+  const refd = doc(expCol());
+  const pendente = await gravarSemTravar(setDoc(refd, {
     ownerId: u.uid,
     ownerName: profile?.name || u.displayName || "Sem nome",
     editors: [],
     createdAt: serverTimestamp(),
     ...campos,
-  });
-  return refd.id;
+  }));
+  return { id: refd.id, pendente };
 }
 
 export function deleteExperiment(id) { return deleteDoc(doc(db, "experiments", id)); }
@@ -184,6 +209,46 @@ export function canEdit(exp, uid, admin) {
   if (!uid) return false;
   if (admin) return true;
   return exp.ownerId === uid || (exp.editors || []).includes(uid);
+}
+
+// ──────────────────────── BIBLIOTECA DE REQUISITOS ────────────────────────
+// biblioteca/{blocoId} = bloco inteiro (titulo, resumo, fonte, categoria, itens[]),
+// ou { removido: true } para esconder um bloco padrão. Montada sobre o padrão do
+// código por lib/requisitos.montarBiblioteca. Membros e gestores editam.
+
+const bibliotecaCol = () => collection(db, "biblioteca");
+
+export function watchBiblioteca(callback, onErro) {
+  return onSnapshot(bibliotecaCol(),
+    (qs) => callback(qs.docs.map((d) => ({ ...d.data(), id: d.id }))),
+    (e) => onErro?.(e));
+}
+
+const quemSou = () => auth.currentUser?.displayName || auth.currentUser?.email || "";
+
+/** Grava o bloco inteiro (cria ou substitui). `novo` marca a data de criação, usada na ordem. */
+export function salvarBloco(bloco, { novo = false } = {}) {
+  const { id, ...resto } = bloco;
+  return setDoc(doc(db, "biblioteca", id), {
+    ...JSON.parse(JSON.stringify(resto)),   // tira undefined, que o Firestore recusa
+    removido: false, atualizadoPor: quemSou(), atualizadoEm: serverTimestamp(),
+    ...(novo ? { criadoEm: serverTimestamp() } : {}),
+  }, { merge: !novo });
+}
+
+/** Bloco padrão: deixa uma marca de removido (o padrão vem do código). Bloco do time: apaga. */
+export function removerBloco(id, ehPadrao) {
+  return ehPadrao
+    ? setDoc(doc(db, "biblioteca", id), { removido: true, atualizadoPor: quemSou(), atualizadoEm: serverTimestamp() })
+    : deleteDoc(doc(db, "biblioteca", id));
+}
+
+/** Volta os blocos padrão ao que está no código (apaga edições e remoções); mantém os blocos criados pelo time. */
+export async function restaurarBlocosPadrao(idsPadrao) {
+  const qs = await getDocs(bibliotecaCol());
+  const lote = writeBatch(db);
+  qs.docs.filter(d => idsPadrao.includes(d.id)).forEach(d => lote.delete(d.ref));
+  await lote.commit();
 }
 
 // ──────────────────────── MEMBROS DO PROJETO ────────────────────────

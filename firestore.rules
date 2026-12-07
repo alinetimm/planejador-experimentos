@@ -37,6 +37,15 @@ service cloud.firestore {
       allow delete: if gestor();
     }
 
+    // Biblioteca de requisitos do time (sobre o padrão do código). Todo mundo
+    // logado lê; membros e gestores editam. `itens` precisa ser lista quando existe.
+    match /biblioteca/{blocoId} {
+      allow read: if autenticado();
+      allow create, update: if (gestor() || membro())
+                            && (!("itens" in request.resource.data) || request.resource.data.itens is list);
+      allow delete: if gestor() || membro();
+    }
+
     match /profiles/{uid} {
       allow read: if autenticado();
       allow create: if autenticado() && uid == eu()

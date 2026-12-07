@@ -1,3 +1,5 @@
+import { BLOCOS_AUTONOMIA_INSPECAO, ORDEM_AUTONOMIA_INSPECAO } from "./requisitosAutonomiaInspecao.js";
+
 // Biblioteca de requisitos do Planejador de Experimentos Hydrone.
 // Cada bloco pertence a uma categoria de experimento (categoria: "manobra" | "bancada" | "veiculo"),
 // e cada categoria a uma equipe (EQUIPES).
@@ -86,6 +88,41 @@ export const CATEGORIAS = [
     descricao: "Consumo e telemetria da missão híbrida, etapa por etapa.",
     icone: "Rocket",
   },
+  {
+    id: "sil",
+    equipe: "autonomia",
+    label: "Simulação (SIL)",
+    descricao: "Software de autonomia testado no simulador: lógica, casos de falha e métricas.",
+    icone: "Monitor",
+  },
+  {
+    id: "hil",
+    equipe: "autonomia",
+    label: "Hardware no laço (HIL)",
+    descricao: "A controladora real rodando a autonomia contra o simulador: tempo real e latência.",
+    icone: "Cpu",
+  },
+  {
+    id: "aut_campo",
+    equipe: "autonomia",
+    label: "Autonomia em campo",
+    descricao: "Versão já aprovada em SIL e HIL, testada no veículo real com piloto de segurança.",
+    icone: "Bot",
+  },
+  {
+    id: "insp_calibracao",
+    equipe: "inspecao",
+    label: "Calibração de sensores",
+    descricao: "Câmera, sonar/ecobatímetro, sonda de qualidade da água e GNSS verificados antes do uso.",
+    icone: "Crosshair",
+  },
+  {
+    id: "insp_missao",
+    equipe: "inspecao",
+    label: "Missão de inspeção / levantamento",
+    descricao: "Planejamento de cobertura, registro por trecho e qualidade do dado entregue.",
+    icone: "ScanSearch",
+  },
 ];
 export const CATEGORIA_PADRAO = "bancada";
 // Blocos e bundles salvos antes de existirem categorias eram todos de manobra de pouso.
@@ -118,7 +155,7 @@ const it = (id, titulo, simples, gera, porque, captura, escopo, unidade = "", mo
 const repete = (item, modo = true) => ({ ...item, repetir: modo });
 const emSequencia = (item) => ({ ...item, sequencia: true });
 
-export const BLOCOS_PADRAO = [
+const BLOCOS_PROTOTIPACAO = [
   {
     id: "A", titulo: "Base de tempo comum", core: true, categoria: "manobra",
     resumo: "Fazer os sensores e as controladoras concordarem sobre \"quando\" cada coisa aconteceu.",
@@ -935,8 +972,11 @@ export const BLOCOS_PADRAO = [
   },
 ];
 
+export const BLOCOS_PADRAO = [...BLOCOS_PROTOTIPACAO, ...BLOCOS_AUTONOMIA_INSPECAO];
+
 // Sugestão de ordem de execução em campo (aparece no topo do plano gerado), por categoria.
 export const ORDEM_SUGERIDA = {
+  ...ORDEM_AUTONOMIA_INSPECAO,
   manobra: [
     { bloco: "seguranca", nota: "Confirme segurança antes de qualquer outra coisa." },
     { bloco: "mec", nota: "Inspeção mecânica." },
@@ -978,36 +1018,63 @@ function comCategoria(bloco) {
   return bloco.categoria ? bloco : { ...bloco, categoria: CATEGORIA_LEGADA_SEM_ID };
 }
 
-export function loadBlocos() {
-  let saved = null;
-  try {
-    const parsed = JSON.parse(window.localStorage.getItem(STORAGE_KEY) || "null");
-    if (Array.isArray(parsed) && parsed.length) saved = parsed;
-  } catch { /* ignora e usa o padrão */ }
-  if (!saved) return BLOCOS_PADRAO;
-  // Itens salvos sem `resposta` explícita nunca foram editados: herdam o tipo do
-  // padrão atual. Sem isso, um tipo novo no padrão (ex.: "hora") só apareceria
-  // depois de "restaurar biblioteca", porque o localStorage guarda o bloco inteiro.
-  const padraoPorId = new Map(BLOCOS_PADRAO.flatMap(b => b.itens.map(i => [i.id, i])));
-  // `repetir` e `sequencia` não são editáveis pela UI, então vêm sempre do padrão.
-  const comRespostaDoPadrao = (item) => {
-    const p = padraoPorId.get(item.id);
-    if (!p) return item;
-    const herdado = item.resposta || !p.resposta ? item : { ...item, resposta: p.resposta, ...(p.opcoes && !item.opcoes ? { opcoes: p.opcoes } : {}) };
-    const flags = Object.fromEntries(["repetir", "sequencia"].filter(k => p[k] !== undefined && herdado[k] === undefined).map(k => [k, p[k]]));
-    return Object.keys(flags).length ? { ...herdado, ...flags } : herdado;
-  };
-  const migrado = saved.map(comCategoria).map(b => ({ ...b, itens: (b.itens || []).map(comRespostaDoPadrao) }));
-  const idsExistentes = new Set(migrado.map(b => b.id));
-  const faltando = BLOCOS_PADRAO.filter(b => !idsExistentes.has(b.id));
-  return faltando.length ? [...migrado, ...faltando] : migrado;
+// Itens gravados sem `resposta` explícita nunca foram editados: herdam o tipo do
+// padrão atual. Sem isso, um tipo novo no padrão (ex.: "hora") não chegaria a um
+// bloco que alguém editou antes. `repetir` e `sequencia` não são editáveis pela UI,
+// então vêm sempre do padrão.
+const padraoPorId = new Map(BLOCOS_PADRAO.flatMap(b => b.itens.map(i => [i.id, i])));
+function comRespostaDoPadrao(item) {
+  const p = padraoPorId.get(item.id);
+  if (!p) return item;
+  const herdado = item.resposta || !p.resposta ? item : { ...item, resposta: p.resposta, ...(p.opcoes && !item.opcoes ? { opcoes: p.opcoes } : {}) };
+  const flags = Object.fromEntries(["repetir", "sequencia"].filter(k => p[k] !== undefined && herdado[k] === undefined).map(k => [k, p[k]]));
+  return Object.keys(flags).length ? { ...herdado, ...flags } : herdado;
 }
-export function saveBlocos(blocos) {
-  try { window.localStorage.setItem(STORAGE_KEY, JSON.stringify(blocos)); } catch { /* localStorage indisponível */ }
+const normalizarBloco = (b) => ({ ...comCategoria(b), itens: (b.itens || []).map(comRespostaDoPadrao) });
+
+/**
+ * Biblioteca do time = padrão do código + o que está em `biblioteca/` no Firestore.
+ * Cada doc da nuvem é um bloco inteiro: com o id de um bloco padrão, substitui o
+ * padrão; com `removido: true`, esconde o bloco; com id novo, é bloco criado pelo time.
+ * Assim uma melhoria no padrão do código chega a todos sem migração, exceto nos
+ * blocos que o time já editou.
+ */
+export function montarBiblioteca(docsNuvem = []) {
+  const porId = new Map(docsNuvem.map(d => [d.id, d]));
+  const padrao = BLOCOS_PADRAO
+    .filter(b => !porId.get(b.id)?.removido)
+    .map(b => (porId.has(b.id) ? normalizarBloco(stripMeta(porId.get(b.id))) : b));
+  const idsPadrao = new Set(BLOCOS_PADRAO.map(b => b.id));
+  const novos = docsNuvem
+    .filter(d => !idsPadrao.has(d.id) && !d.removido)
+    .sort((a, b) => (a.criadoEm?.toMillis?.() ?? 0) - (b.criadoEm?.toMillis?.() ?? 0))
+    .map(d => normalizarBloco(stripMeta(d)));
+  return [...padrao, ...novos];
 }
-export function resetBlocos() {
+// Campos de controle do doc que não fazem parte do bloco.
+function stripMeta(d) {
+  const { atualizadoPor, atualizadoEm, criadoEm, removido, ...bloco } = d;
+  return bloco;
+}
+export const ehBlocoPadrao = (id) => BLOCOS_PADRAO.some(b => b.id === id);
+
+// ── Biblioteca antiga, só no navegador (antes de ir para a nuvem) ──
+// Lida uma vez para oferecer o envio do que a pessoa personalizou; depois apagada.
+export function personalizacoesLocais() {
+  let salvo = null;
+  try { salvo = JSON.parse(window.localStorage.getItem(STORAGE_KEY) || "null"); } catch { /* ignora */ }
+  if (!Array.isArray(salvo) || !salvo.length) return null;
+  const idsPadrao = new Set(BLOCOS_PADRAO.map(b => b.id));
+  // Blocos criados pela pessoa e itens que ela acrescentou a blocos padrão.
+  const blocosNovos = salvo.filter(b => b && !idsPadrao.has(b.id) && (b.itens || []).length).map(normalizarBloco);
+  const itensNovos = salvo.filter(b => b && idsPadrao.has(b.id))
+    .map(b => ({ blocoId: b.id, itens: (b.itens || []).filter(i => !padraoPorId.has(i.id)).map(comRespostaDoPadrao) }))
+    .filter(x => x.itens.length);
+  const total = blocosNovos.reduce((n, b) => n + b.itens.length, 0) + itensNovos.reduce((n, x) => n + x.itens.length, 0);
+  return total ? { blocosNovos, itensNovos, total } : null;
+}
+export function esquecerBibliotecaLocal() {
   try { window.localStorage.removeItem(STORAGE_KEY); } catch { /* localStorage indisponível */ }
-  return BLOCOS_PADRAO;
 }
 /** Linha nova da planilha de campo, preenchida a partir da anterior (ver `repetir`, `sequencia`). */
 export function novaLinhaPlanilha(itens, anterior, hoje) {

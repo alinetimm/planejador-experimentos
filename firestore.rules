@@ -2,83 +2,122 @@ rules_version = '2';
 
 // Regras do Planejador de Experimentos — Hydrone
 //
-// Modelo: todo mundo autenticado LÊ tudo (o time compartilha os protocolos);
-// escrever exige ser dono, editor ou admin. `role` e `editors` nunca são
-// escritos pelo cliente fora das transições previstas.
+// Modelo: só MEMBROS (lista membros/) e GESTORES leem; escrever um experimento
+// exige ser dono, editor (por uid ou por e-mail) ou gestor. `role`, `ownerId`,
+// `editors` e `editoresEmail` nunca são escritos pelo cliente fora das
+// transições previstas.
 
 service cloud.firestore {
   match /databases/{database}/documents {
 
     function autenticado()  { return request.auth != null; }
-    function admin()        { return autenticado() && request.auth.token.admin == true; }
     function eu()           { return request.auth.uid; }
-
-    function podeEditarExp(expId) {
-      let e = get(/databases/$(database)/documents/experiments/$(expId)).data;
-      return admin() || e.ownerId == eu() || (e.editors is list && eu() in e.editors);
+    function meuEmail() {
+      return autenticado() && request.auth.token.email is string ? request.auth.token.email.lower() : "";
     }
 
-    // Admin por perfil: `role: "admin"` em profiles/{uid}, editável só pelo console
-    // do Firebase (o cliente não muda `role`). Vale para a lista de membros.
+    // Gestor = custom claim `admin` ou `role: "admin"` no próprio perfil
+    // (o cliente não muda `role`; só pelo console do Firebase).
     function gestor() {
-      return admin() || (autenticado()
-        && get(/databases/$(database)/documents/profiles/$(eu())).data.role == "admin");
+      return autenticado() && (request.auth.token.admin == true
+        || get(/databases/$(database)/documents/profiles/$(eu())).data.role == "admin");
     }
     function membro() {
-      return autenticado() && request.auth.token.email is string
-        && exists(/databases/$(database)/documents/membros/$(request.auth.token.email.lower()));
+      return meuEmail() != ""
+        && exists(/databases/$(database)/documents/membros/$(meuEmail()));
+    }
+    function leitor() { return gestor() || membro(); }
+
+    // Editor de um experimento: pelo uid (forma antiga, quem já tinha entrado)
+    // ou pelo e-mail (qualquer membro, mesmo antes do primeiro login).
+    function editorDe(d) {
+      return (d.get("editors", []) is list && eu() in d.get("editors", []))
+        || (meuEmail() != "" && meuEmail() in d.get("editoresEmail", []));
+    }
+    function podeEditarExp(expId) {
+      let e = get(/databases/$(database)/documents/experiments/$(expId)).data;
+      return gestor() || e.ownerId == eu() || editorDe(e);
+    }
+    function podeLerExp(expId) {
+      return leitor() || podeEditarExp(expId);
     }
 
     // Lista de quem recebe o aviso de ensaio planejado. Tem e-mails pessoais:
     // só membros e gestores leem; só gestores escrevem.
     match /membros/{email} {
-      allow read: if gestor() || membro();
+      allow read: if leitor();
       allow create, update: if gestor() && request.resource.data.email == email;
       allow delete: if gestor();
     }
 
-    // Biblioteca de requisitos do time (sobre o padrão do código). Todo mundo
-    // logado lê; membros e gestores editam. `itens` precisa ser lista quando existe.
+    // Biblioteca de requisitos do time (sobre o padrão do código).
     match /biblioteca/{blocoId} {
-      allow read: if autenticado();
-      allow create, update: if (gestor() || membro())
+      allow read: if leitor();
+      allow create, update: if leitor()
                             && (!("itens" in request.resource.data) || request.resource.data.itens is list);
-      allow delete: if gestor() || membro();
+      allow delete: if leitor();
     }
 
     match /profiles/{uid} {
-      allow read: if autenticado();
+      // O próprio perfil é sempre legível: é por ele que se descobre se a pessoa é gestora.
+      allow read: if leitor() || (autenticado() && uid == eu());
       allow create: if autenticado() && uid == eu()
                     && request.resource.data.role == "member";
       // O cliente atualiza nome/email/foto; `role` só muda por custom claim/console.
       allow update: if autenticado() && uid == eu()
                     && request.resource.data.role == resource.data.role;
-      allow delete: if admin();
+      allow delete: if gestor();
     }
 
     match /experiments/{expId} {
-      allow read: if autenticado();
-      allow create: if autenticado()
+      allow read: if leitor()
+                  || (autenticado() && (resource.data.ownerId == eu() || editorDe(resource.data)));
+      allow create: if leitor()
                     && request.resource.data.ownerId == eu()
-                    && request.resource.data.editors.size() == 0;
-      // Dono e admin podem mexer em tudo, inclusive na lista de editores.
-      // Editor pode salvar conteúdo, mas não se promover nem trocar o dono.
-      allow update: if admin()
+                    && request.resource.data.editors.size() == 0
+                    && request.resource.data.get("editoresEmail", []).size() == 0;
+      // Dono e gestor mexem em tudo, inclusive nos editores.
+      // Editor salva conteúdo, mas não se promove, não adiciona outros nem troca o dono.
+      allow update: if gestor()
                     || resource.data.ownerId == eu()
-                    || (eu() in resource.data.editors
+                    || (editorDe(resource.data)
                         && request.resource.data.ownerId == resource.data.ownerId
-                        && request.resource.data.editors == resource.data.editors);
-      allow delete: if admin() || resource.data.ownerId == eu();
+                        && request.resource.data.get("editors", []) == resource.data.get("editors", [])
+                        && request.resource.data.get("editoresEmail", []) == resource.data.get("editoresEmail", []));
+      allow delete: if gestor() || resource.data.ownerId == eu();
 
       // Anexos: o navegador envia o arquivo ao Drive e só então cria o doc,
       // já com o fileId devolvido pelo Drive.
       match /attachments/{anexoId} {
-        allow read: if autenticado();
+        allow read: if podeLerExp(expId);
         allow create: if podeEditarExp(expId)
                       && request.resource.data.uploadedBy == eu()
                       && request.resource.data.drive.status == "ok"
                       && request.resource.data.drive.fileId is string;
         allow update, delete: if podeEditarExp(expId);
+      }
+
+      // Histórico: só se acrescenta (ninguém reescreve o passado), com autor e hora do servidor.
+      match /historico/{eventoId} {
+        allow read: if podeLerExp(expId);
+        allow create: if podeEditarExp(expId)
+                      && request.resource.data.uid == eu()
+                      && request.resource.data.quando == request.time
+                      && request.resource.data.acao is string;
+        allow delete: if gestor();
+      }
+
+      // Comentários: qualquer leitor comenta; apaga o autor, o dono ou um gestor.
+      match /comentarios/{comentarioId} {
+        allow read: if podeLerExp(expId);
+        allow create: if podeLerExp(expId)
+                      && request.resource.data.uid == eu()
+                      && request.resource.data.quando == request.time
+                      && request.resource.data.texto is string
+                      && request.resource.data.texto.size() > 0
+                      && request.resource.data.texto.size() <= 2000;
+        allow delete: if autenticado() && (resource.data.uid == eu() || gestor()
+                      || get(/databases/$(database)/documents/experiments/$(expId)).data.ownerId == eu());
       }
     }
   }

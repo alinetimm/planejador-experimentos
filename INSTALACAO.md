@@ -115,6 +115,23 @@ Depois de atualizar o código, publique as regras de novo (incluem `biblioteca/`
 npx firebase-tools deploy --only firestore:rules --project hydrone-6ca76
 ```
 
+## 2d. Permissões e colaboração
+
+- **Quem vê:** só quem está em *Membros do projeto* ou é gestor. Outra conta Google vê a
+  tela "Acesso só para membros". (Antes, qualquer conta Google lia tudo.)
+- **Quem edita um experimento:** o dono, um gestor, ou um **editor**. O dono (ou gestor) dá
+  edição na etapa *Finalizar › Compartilhar*, escolhendo qualquer membro pelo nome ou e-mail,
+  mesmo quem nunca entrou no app; vale a partir do primeiro login daquela pessoa
+  (`editoresEmail`). Editor salva conteúdo, mas não muda o dono nem os editores.
+- **Gestor** = custom claim `admin` ou `role: "admin"` no perfil. Vale para tudo: lista de
+  membros, restaurar a biblioteca e editar/excluir qualquer experimento.
+- **Link direto:** *Copiar link* (barra do experimento, Compartilhar ou lista do time) gera
+  `…/?exp=<id>`; quem é membro abre direto naquele experimento.
+- **Comentários** (`experiments/{id}/comentarios`): qualquer membro comenta; apagam o autor,
+  o dono ou um gestor.
+- **Histórico** (`experiments/{id}/historico`): cada salvamento registra quem, quando e o
+  que mudou; também convites e mudanças de editores. Só acrescenta, ninguém reescreve.
+
 ## 3. Schema
 
 ### `experiments/{id}`

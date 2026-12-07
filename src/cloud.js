@@ -5,7 +5,7 @@ import {
 } from "firebase/auth";
 import {
   collection, doc, getDoc, getDocs, setDoc, addDoc, updateDoc, deleteDoc,
-  query, orderBy, onSnapshot, serverTimestamp, arrayUnion, arrayRemove, writeBatch,
+  query, orderBy, onSnapshot, serverTimestamp, arrayUnion, arrayRemove, writeBatch, limit,
 } from "firebase/firestore";
 import { normalizarVacuo, migrarCategoria } from "./lib/vacuo";
 
@@ -107,7 +107,7 @@ function expSummary(d) {
     statusEstanqueidade: x.statusEstanqueidade || null,
     equipe: x.equipe || "prototipacao", horaInicio: x.horaInicio || "", local: x.local || "",
     aviso: x.aviso || null,
-    ownerId: x.ownerId, ownerName: x.ownerName, editors: x.editors || [],
+    ownerId: x.ownerId, ownerName: x.ownerName, editors: x.editors || [], editoresEmail: x.editoresEmail || [],
     createdAt: x.createdAt, updatedAt: x.updatedAt,
   };
 }
@@ -118,9 +118,10 @@ export async function listExperiments() {
 }
 
 // Versão em tempo real (a lista se atualiza sozinha quando alguém salva).
-export function watchExperiments(callback) {
+export function watchExperiments(callback, onErro) {
   return onSnapshot(query(expCol(), orderBy("updatedAt", "desc")),
-    (qs) => callback(qs.docs.map(expSummary)));
+    (qs) => callback(qs.docs.map(expSummary)),
+    (e) => onErro?.(e));
 }
 
 /** Todos os experimentos com o bundle parseado — para o painel do time. */
@@ -182,7 +183,7 @@ export async function saveExperiment({ id, title, modo, kind, responsavel, data,
   const pendente = await gravarSemTravar(setDoc(refd, {
     ownerId: u.uid,
     ownerName: profile?.name || u.displayName || "Sem nome",
-    editors: [],
+    editors: [], editoresEmail: [],
     createdAt: serverTimestamp(),
     ...campos,
   }));
@@ -204,12 +205,53 @@ export function revokeEditor(expId, uid) {
   return updateDoc(doc(db, "experiments", expId), { editors: arrayRemove(uid) });
 }
 
-// Helper de UI: a pessoa pode editar este experimento?
-export function canEdit(exp, uid, admin) {
+// Editor por e-mail: qualquer membro, mesmo quem ainda não entrou no app — a
+// permissão passa a valer no primeiro login com aquele e-mail (ver firestore.rules).
+export function concederEdicaoPorEmail(expId, email) {
+  return updateDoc(doc(db, "experiments", expId), { editoresEmail: arrayUnion(email.toLowerCase()) });
+}
+export function revogarEdicaoPorEmail(expId, email) {
+  return updateDoc(doc(db, "experiments", expId), { editoresEmail: arrayRemove(email.toLowerCase()) });
+}
+
+// Helper de UI: a pessoa pode editar este experimento? (espelha editorDe nas regras)
+export function canEdit(exp, uid, admin, email = auth.currentUser?.email) {
   if (!uid) return false;
   if (admin) return true;
-  return exp.ownerId === uid || (exp.editors || []).includes(uid);
+  return exp.ownerId === uid || (exp.editors || []).includes(uid)
+    || (!!email && (exp.editoresEmail || []).includes(email.toLowerCase()));
 }
+
+// ──────────────────────── HISTÓRICO E COMENTÁRIOS ────────────────────────
+// experiments/{id}/historico: só acrescenta { acao, resumo, quem, uid, quando }.
+// experiments/{id}/comentarios: { texto, quem, uid, foto, quando }.
+// Gravados sem esperar o servidor: offline, entram na fila como o resto.
+
+export function registrarHistorico(expId, acao, resumo = "") {
+  const u = auth.currentUser;
+  if (!expId || !u) return;
+  addDoc(collection(db, "experiments", expId, "historico"), {
+    acao, resumo, quem: u.displayName || u.email || "", uid: u.uid, quando: serverTimestamp(),
+  }).catch(() => { /* histórico é complementar: não atrapalha o salvamento */ });
+}
+export function watchHistorico(expId, callback) {
+  return onSnapshot(query(collection(db, "experiments", expId, "historico"), orderBy("quando", "desc"), limit(60)),
+    (qs) => callback(qs.docs.map(d => ({ id: d.id, ...d.data({ serverTimestamps: "estimate" }) }))),
+    () => callback([]));
+}
+
+export function watchComentarios(expId, callback) {
+  return onSnapshot(query(collection(db, "experiments", expId, "comentarios"), orderBy("quando", "asc")),
+    (qs) => callback(qs.docs.map(d => ({ id: d.id, ...d.data({ serverTimestamps: "estimate" }) }))),
+    () => callback([]));
+}
+export function comentar(expId, texto) {
+  const u = auth.currentUser;
+  return addDoc(collection(db, "experiments", expId, "comentarios"), {
+    texto: texto.trim().slice(0, 2000), quem: u.displayName || u.email || "", uid: u.uid, foto: u.photoURL || "", quando: serverTimestamp(),
+  });
+}
+export function apagarComentario(expId, id) { return deleteDoc(doc(db, "experiments", expId, "comentarios", id)); }
 
 // ──────────────────────── BIBLIOTECA DE REQUISITOS ────────────────────────
 // biblioteca/{blocoId} = bloco inteiro (titulo, resumo, fonte, categoria, itens[]),

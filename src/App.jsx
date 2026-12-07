@@ -4,7 +4,7 @@ import {
   User, LogOut, Save, FolderOpen, RotateCcw, AlertTriangle, X, FileText,
   DownloadCloud, FunctionSquare, Pencil, ArrowLeft, LogIn, Users, Share2, Lock, Copy, CloudUpload, Menu,
   Megaphone, CalendarClock, ExternalLink, UserPlus, Loader2, Send, CheckCircle2, Circle,
-  Monitor, Cpu, Bot, Crosshair, ScanSearch,
+  Monitor, Cpu, Bot, Crosshair, ScanSearch, Link2, MessageSquare, ShieldOff,
 } from "lucide-react";
 import * as cloud from "./cloud";
 import { download, toCSV } from "./lib/stats";
@@ -12,6 +12,8 @@ import { montarBiblioteca, ehBlocoPadrao, personalizacoesLocais, esquecerBibliot
 import { camposFaltandoNoAviso, montarAviso, assinaturaDoAviso, lerListaDeMembros, DURACAO_PADRAO_MIN, FUSO } from "./lib/aviso";
 import AnalisarDados from "./AnalisarDados";
 import TesteVacuo from "./TesteVacuo";
+import { Comentarios, Historico } from "./ColaboracaoExperimento";
+import { resumoMudancas } from "./lib/historico";
 import Finalizar from "./Finalizar";
 import { gerarPdfFolha } from "./lib/folhaPdf";
 import PlanilhaCampo, { CampoHora } from "./PlanilhaCampo";
@@ -69,6 +71,11 @@ export default function App() {
   const [currentUser, setCurrentUser] = useState(null);
   const [isAdmin, setIsAdmin] = useState(false);
   const [cloudList, setCloudList] = useState([]);
+  // Leitura só para membros: quem não está na lista (nem é gestor) cai numa tela explicativa.
+  const [semAcesso, setSemAcesso] = useState(false);
+  // Último bundle salvo/aberto: base do resumo "o que mudou" no histórico.
+  const ultimoSalvo = useRef(null);
+  const [linkAberto, setLinkAberto] = useState(false);
   const [currentExp, setCurrentExp] = useState(null);
   const [profilesList, setProfilesList] = useState([]);
   const [membros, setMembros] = useState([]);
@@ -155,8 +162,8 @@ export default function App() {
     const unsub = cloud.watchAuth(async (user) => {
       if (user) {
         setCurrentUser({ uid: user.uid, name: user.displayName || (user.email || "").split("@")[0] || "Sem nome", email: user.email || "", photoURL: user.photoURL || "" });
-        try { setIsAdmin(await cloud.isAdminAsync()); } catch { setIsAdmin(false); }
-        try { setGestorMembros(await cloud.podeGerenciarMembros()); } catch { setGestorMembros(false); }
+        // Gestor = custom claim admin ou role "admin" no perfil — o mesmo critério das regras.
+        try { const g = await cloud.podeGerenciarMembros(); setIsAdmin(g); setGestorMembros(g); } catch { setIsAdmin(false); setGestorMembros(false); }
       } else { setCurrentUser(null); setIsAdmin(false); setGestorMembros(false); setCurrentExp(null); }
     });
     return unsub;
@@ -164,7 +171,8 @@ export default function App() {
 
   useEffect(() => {
     if (!currentUser) { setCloudList([]); setProfilesList([]); return; }
-    const unsub = cloud.watchExperiments(setCloudList);
+    setSemAcesso(false);
+    const unsub = cloud.watchExperiments((l) => { setCloudList(l); setSemAcesso(false); }, (e) => { if (e?.code === "permission-denied") setSemAcesso(true); });
     cloud.listProfiles().then(setProfilesList).catch(() => {});
     return unsub;
   }, [currentUser]);
@@ -181,7 +189,7 @@ export default function App() {
 
   const doLogin = async () => { setBusy(true); try { await cloud.signInGoogle(); } catch { flash("Falha no login com Google"); } setBusy(false); };
   const switchUser = async () => { try { await cloud.signOutUser(); } catch {} setCurrentExp(null); applyBundle(null); setStep(1); };
-  const resetForm = () => { setCurrentExp(null); applyBundle({ meta: { ...META_DEF, responsavel: currentUser?.name || "" }, categoria: CATEGORIA_PADRAO }); setStep(1); flash("Novo rascunho"); };
+  const resetForm = () => { definirLink(null); ultimoSalvo.current = null; setCurrentExp(null); applyBundle({ meta: { ...META_DEF, responsavel: currentUser?.name || "" }, categoria: CATEGORIA_PADRAO }); setStep(1); flash("Novo rascunho"); };
 
   // ── Persistência na nuvem (Firestore), por pessoa ──
   const canEditCurrent = currentExp ? cloud.canEdit(currentExp, currentUser?.uid, isAdmin) : true;
@@ -204,8 +212,14 @@ export default function App() {
     setBusy(true);
     try {
       const b = bundle();
+      const novo = !currentExp?.id;
       const { id, pendente } = await cloud.saveExperiment({ id: currentExp?.id, title: t, modo: categoriaAtiva, kind: "protocolo", responsavel: meta.responsavel || "", data: meta.data || "", resumoModo: resumoModoFases(categoriaAtiva, meta), equipe: equipeDaCategoria(categoriaAtiva), horaInicio: meta.horaInicio || "", local: (meta.local || "").trim(), bundle: { ...b, meta: { ...b.meta, nome: t } } });
-      setCurrentExp(prev => ({ id, title: t, ownerId: prev?.ownerId || currentUser.uid, ownerName: prev?.ownerName || currentUser.name, editors: prev?.editors || [], folhaPdf: prev?.id === id ? prev.folhaPdf : undefined, aviso: prev?.id === id ? prev.aviso : undefined }));
+      const salvoAgora = { ...b, meta: { ...b.meta, nome: t } };
+      const mudancas = resumoMudancas(novo ? null : ultimoSalvo.current, salvoAgora);
+      if (novo || mudancas) cloud.registrarHistorico(id, novo ? "criou" : "salvou", mudancas);
+      ultimoSalvo.current = salvoAgora;
+      setCurrentExp(prev => ({ id, title: t, ownerId: prev?.ownerId || currentUser.uid, ownerName: prev?.ownerName || currentUser.name, editors: prev?.editors || [], editoresEmail: prev?.editoresEmail || [], folhaPdf: prev?.id === id ? prev.folhaPdf : undefined, aviso: prev?.id === id ? prev.aviso : undefined }));
+      if (novo) definirLink(id);
       flash(pendente ? "Salvo no aparelho — sobe para a nuvem sozinho quando a conexão voltar" : "Salvo na nuvem", pendente ? 5000 : 2200);
       return { id, title: t, pendente };
     } catch { flash("Não foi possível salvar (sem permissão?)"); return null; }
@@ -217,12 +231,22 @@ export default function App() {
     setBusy(true);
     try {
       const full = await cloud.getExperiment(summary.id);
-      if (full?.bundle) applyBundle({ ...full.bundle, meta: { ...full.bundle.meta, nome: full.bundle.meta?.nome || (full.title !== "Sem título" ? full.title : "") || "" } });
-      setCurrentExp({ id: full.id, title: full.title, ownerId: full.ownerId, ownerName: full.ownerName, editors: full.editors || [], folhaPdf: full.folhaPdf, aviso: full.aviso || undefined });
-      setStep(1); flash(`"${full.title}" aberto${cloud.canEdit({ ownerId: full.ownerId, editors: full.editors }, currentUser?.uid, isAdmin) ? "" : " (somente leitura)"}`);
-    } catch { flash("Erro ao abrir o experimento"); }
-    setBusy(false); setShowSaves(false);
+      if (!full) { flash("Esse experimento não existe mais (ou foi excluído)", 5000); definirLink(null); return; }
+      const aberto = full.bundle ? { ...full.bundle, meta: { ...full.bundle.meta, nome: full.bundle.meta?.nome || (full.title !== "Sem título" ? full.title : "") || "" } } : null;
+      if (aberto) applyBundle(aberto);
+      ultimoSalvo.current = aberto;
+      setCurrentExp({ id: full.id, title: full.title, ownerId: full.ownerId, ownerName: full.ownerName, editors: full.editors || [], editoresEmail: full.editoresEmail || [], folhaPdf: full.folhaPdf, aviso: full.aviso || undefined });
+      definirLink(full.id);
+      setStep(1); flash(`"${full.title}" aberto${cloud.canEdit({ ownerId: full.ownerId, editors: full.editors, editoresEmail: full.editoresEmail }, currentUser?.uid, isAdmin) ? "" : " (somente leitura)"}`);
+    } catch (e) { flash(e?.code === "permission-denied" ? "Sem permissão para abrir este experimento" : "Erro ao abrir o experimento", 5000); }
+    finally { setBusy(false); setShowSaves(false); }
   };
+  useEffect(() => {
+    if (!currentUser || linkAberto) return;
+    setLinkAberto(true);
+    const id = new URLSearchParams(window.location.search).get("exp");
+    if (id) openExperiment({ id });
+  }, [currentUser]);
   const duplicarComoModelo = async (summary) => {
     setBusy(true);
     try {
@@ -232,7 +256,7 @@ export default function App() {
         // teste de vácuo são de uma cápsula num dia específico: não se herdam.
         applyBundle({ ...full.bundle, ensaioRows: [], sessaoValores: {}, testeVacuo: null, meta: { ...full.bundle.meta, nome: full.bundle.meta?.nome ? `${full.bundle.meta.nome} (cópia)` : "", data: today() } });
       }
-      setCurrentExp(null);
+      setCurrentExp(null); definirLink(null); ultimoSalvo.current = null;
       setStep(1); setShowSaves(false);
       flash("Modelo duplicado — checklist pronto, dados em branco");
     } catch { flash("Erro ao duplicar"); }
@@ -243,8 +267,40 @@ export default function App() {
     try { await cloud.deleteExperiment(summary.id); if (currentExp?.id === summary.id) setCurrentExp(null); flash("Excluído"); }
     catch { flash("Sem permissão para excluir"); }
   };
+  // Link direto: ?exp=<id> na URL. Abrir um experimento põe o id; rascunho novo tira.
+  const definirLink = (id) => {
+    const u = new URL(window.location.href);
+    if (id) u.searchParams.set("exp", id); else u.searchParams.delete("exp");
+    window.history.replaceState(null, "", u);
+  };
+  const linkDoExperimento = (id) => `${window.location.origin}/?exp=${id}`;
+  const copiarLink = async (id) => {
+    try { await navigator.clipboard.writeText(linkDoExperimento(id)); flash("Link copiado — quem é membro abre direto neste experimento"); }
+    catch { window.prompt("Copie o link:", linkDoExperimento(id)); }
+  };
+  const [emailEditor, setEmailEditor] = useState("");
+  const darEdicao = async (email) => {
+    const e = (email || "").trim().toLowerCase();
+    if (!currentExp?.id || !e) return;
+    if ((currentExp.editoresEmail || []).includes(e)) { flash("Essa pessoa já é editora"); return; }
+    if (!membros.some(m => m.email === e)) { flash("Só membros do projeto podem ser editores — inclua o e-mail em Membros do projeto antes", 6000); return; }
+    try {
+      await cloud.concederEdicaoPorEmail(currentExp.id, e);
+      setCurrentExp(p => ({ ...p, editoresEmail: [...(p.editoresEmail || []), e] }));
+      cloud.registrarHistorico(currentExp.id, "editor_add", nomeDoEmail(e));
+      setEmailEditor(""); flash("Edição concedida — vale assim que a pessoa entrar no app");
+    } catch { flash("Só o dono do experimento ou um gestor pode dar edição", 5000); }
+  };
+  const tirarEdicao = async (email) => {
+    try {
+      await cloud.revogarEdicaoPorEmail(currentExp.id, email);
+      setCurrentExp(p => ({ ...p, editoresEmail: (p.editoresEmail || []).filter(x => x !== email) }));
+      cloud.registrarHistorico(currentExp.id, "editor_rem", nomeDoEmail(email));
+    } catch { flash("Sem permissão para tirar a edição", 5000); }
+  };
+  const nomeDoEmail = (e) => membros.find(m => m.email === e)?.nome || profilesList.find(p => (p.email || "").toLowerCase() === e)?.name || e;
   const addEditor = async (uid) => { if (!currentExp?.id || !uid) return; try { await cloud.grantEditor(currentExp.id, uid); setCurrentExp(p => ({ ...p, editors: [...(p.editors || []), uid] })); flash("Permissão concedida"); } catch { flash("Sem permissão"); } };
-  const removeEditor = async (uid) => { try { await cloud.revokeEditor(currentExp.id, uid); setCurrentExp(p => ({ ...p, editors: (p.editors || []).filter(x => x !== uid) })); } catch {} };
+  const removeEditor = async (uid) => { try { await cloud.revokeEditor(currentExp.id, uid); setCurrentExp(p => ({ ...p, editors: (p.editors || []).filter(x => x !== uid) })); cloud.registrarHistorico(currentExp.id, "editor_rem", profilesList.find(x => x.uid === uid)?.name || uid.slice(0, 6)); } catch { flash("Sem permissão para tirar a edição", 5000); } };
 
   // ── Aviso ao time (convite do Google Calendar, antes do ensaio) ──
   const avisoAtual = currentExp?.aviso || null;
@@ -287,6 +343,7 @@ export default function App() {
       const { eventoId, link } = await cloud.publicarAvisoNoCalendar({ aviso: previaAviso, convidados: convidadosAviso, fuso: FUSO, eventoId: avisoAtual?.eventoId });
       const registro = { eventoId, link, convidados: convidadosAviso.length, publicadoPor: currentUser.name, publicadoPorUid: currentUser.uid, assinatura: assinaturaDoAviso(meta), data: meta.data, horaInicio: meta.horaInicio };
       await cloud.registrarAviso(salvo.id, registro);
+      cloud.registrarHistorico(salvo.id, avisoAtual ? "convite_atualizado" : "convite", `${convidadosAviso.length} pessoas`);
       setCurrentExp(p => (p ? { ...p, aviso: { ...registro, enviadoEm: new Date() } } : p));
       setShowAviso(false);
       flash(avisoAtual ? "Atualização enviada ao time" : `Aviso enviado a ${convidadosAviso.length} pessoas`, 4000);
@@ -570,6 +627,18 @@ export default function App() {
     </div>);
   }
 
+  if (semAcesso && !gestorMembros) {
+    return (<div className="min-h-screen bg-gradient-to-br from-slate-900 via-blue-900 to-blue-800 flex flex-col items-center justify-center p-4" style={{ fontFamily: "ui-sans-serif, system-ui, sans-serif" }}>
+      <img src="/hydrone-logo.png" alt="Hydrone" className="w-40 mb-6 drop-shadow-lg select-none" draggable="false" />
+      <div className="bg-white rounded-2xl shadow-xl w-full max-w-md p-6">
+        <h1 className="text-lg font-bold text-slate-800 mb-1 flex items-center gap-2"><ShieldOff size={20} className="text-amber-600" /> Acesso só para membros</h1>
+        <p className="text-sm text-slate-600 mb-3">A conta <b>{currentUser.email}</b> não está na lista de membros do projeto Hydrone, então os experimentos não aparecem.</p>
+        <p className="text-sm text-slate-500 mb-5">Peça a um gestor do projeto para incluir este e-mail em <i>Membros do projeto</i>, ou entre com a conta Google que você usa no projeto.</p>
+        <button onClick={switchUser} className="w-full flex items-center justify-center gap-2 bg-blue-700 hover:bg-blue-800 text-white font-semibold px-4 py-2.5 rounded-lg text-sm"><LogOut size={16} /> Entrar com outra conta</button>
+      </div>
+    </div>);
+  }
+
   return (
     <div className="min-h-screen flex flex-col bg-slate-50 text-slate-800" style={{ fontFamily: "ui-sans-serif, system-ui, sans-serif" }}>
       <header className="bg-gradient-to-r from-[#12185a] via-[#1e1b78] to-[#3a3ad8] text-white">
@@ -596,6 +665,17 @@ export default function App() {
       </header>
 
       <main className="w-full flex-1 max-w-6xl mx-auto px-4 py-6">
+        {currentExp?.id && (
+          <div className="mb-4 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-slate-500 bg-white border border-slate-200 rounded-lg px-3 py-2">
+            <span className="text-slate-700 font-semibold truncate max-w-[60%]">{currentExp.title}</span>
+            <span>dono: {currentExp.ownerId === currentUser?.uid ? "você" : currentExp.ownerName}</span>
+            {!readOnly && currentExp.ownerId !== currentUser?.uid && <span className="text-blue-700 font-medium">você pode editar</span>}
+            <span className="ml-auto flex items-center gap-3">
+              <button onClick={() => { setStep(3); setTimeout(() => document.getElementById("secao-comentarios")?.scrollIntoView({ behavior: "smooth" }), 50); }} className="flex items-center gap-1 text-blue-700 font-medium"><MessageSquare size={13} /> Comentários</button>
+              <button onClick={() => copiarLink(currentExp.id)} className="flex items-center gap-1 text-blue-700 font-medium"><Link2 size={13} /> Copiar link</button>
+            </span>
+          </div>
+        )}
         {!online && (<div className="mb-4 flex items-center gap-2 bg-slate-800 text-white rounded-lg px-3 py-2 text-sm"><CloudUpload size={15} className="shrink-0 opacity-70" /> Sem conexão. Pode preencher e salvar normalmente: fica guardado no aparelho e sobe sozinho quando a internet voltar. Convite e envio ao Drive precisam de conexão.</div>)}
         {readOnly && (<div className="mb-4 flex items-center gap-2 bg-amber-50 border border-amber-200 text-amber-800 rounded-lg px-3 py-2 text-sm"><Lock size={15} className="shrink-0" /> Somente leitura — você não é dono nem editor deste experimento. As alterações não serão salvas.</div>)}
 
@@ -884,23 +964,43 @@ export default function App() {
             onExportarJson={exportJSON} onImportarJson={importJSON} />
 
           {/* Sempre visível no fim: sem salvar ainda não há experimento para compartilhar,
-              e só o dono (ou admin) concede edição — nos outros casos explica o porquê. */}
+              e só o dono (ou gestor) concede edição — nos outros casos explica o porquê. */}
           <section className="bg-white rounded-xl border border-slate-200 p-4">
-            <h3 className="text-xs font-semibold text-slate-500 uppercase tracking-wide mb-2 flex items-center gap-1.5"><Share2 size={13} className="text-blue-700" /> Compartilhar edição</h3>
-            {currentExp?.id && isOwnerCurrent ? (
-              <div className="flex gap-2">
-                <select id="editorSel" className="flex-1 min-w-0 px-2 py-1.5 text-sm border border-slate-200 rounded bg-white outline-none focus:border-blue-400"><option value="">Escolher pessoa…</option>{profilesList.filter(p => p.uid !== currentExp.ownerId && !(currentExp.editors || []).includes(p.uid)).map(p => <option key={p.uid} value={p.uid}>{p.name}</option>)}</select>
-                <button onClick={() => { const el = document.getElementById("editorSel"); if (el?.value) { addEditor(el.value); el.value = ""; } }} className="text-sm bg-blue-700 hover:bg-blue-800 text-white px-3 rounded-lg font-medium">Conceder</button>
-              </div>
-            ) : (
-              <p className="text-xs text-slate-500">
-                {!currentExp?.id
-                  ? <>Salve o experimento para liberar o compartilhamento — pelo botão de envio acima ou em <b>Salvar</b>, no menu.</>
-                  : <>Só o dono do experimento{currentExp.ownerName ? ` (${currentExp.ownerName})` : ""} pode conceder edição a outras pessoas.</>}
-              </p>
-            )}
-            {(currentExp?.editors || []).length > 0 && (<div className="flex flex-wrap gap-1.5 mt-2">{currentExp.editors.map(uid => { const p = profilesList.find(x => x.uid === uid); return (<span key={uid} className="flex items-center gap-1 text-xs bg-blue-50 text-blue-800 rounded-full pl-2 pr-1 py-0.5">{p?.name || uid.slice(0, 6)}{isOwnerCurrent && <button onClick={() => removeEditor(uid)} aria-label={`Remover edição de ${p?.name || "esta pessoa"}`} className="hover:text-rose-500"><X size={12} /></button>}</span>); })}</div>)}
+            <div className="flex items-center justify-between gap-2 mb-2 flex-wrap">
+              <h3 className="text-xs font-semibold text-slate-500 uppercase tracking-wide flex items-center gap-1.5"><Share2 size={13} className="text-blue-700" /> Compartilhar</h3>
+              {currentExp?.id && <button onClick={() => copiarLink(currentExp.id)} className="text-xs font-semibold text-blue-700 hover:text-blue-900 flex items-center gap-1"><Link2 size={13} /> Copiar link do experimento</button>}
+            </div>
+            {!currentExp?.id ? (
+              <p className="text-xs text-slate-500">Salve o experimento para liberar o compartilhamento — pelo botão de envio acima ou em <b>Salvar</b>, no menu.</p>
+            ) : (<>
+              <p className="text-xs text-slate-500 mb-2">Todo membro do projeto pode <b>ver</b> e comentar. Para <b>editar</b>, a pessoa precisa ser dona ({currentExp.ownerName || "—"}), editora ou gestora.</p>
+              {isOwnerCurrent ? (
+                <div className="flex gap-2">
+                  <input list="lista-membros-editor" value={emailEditor} onChange={e => setEmailEditor(e.target.value)} onKeyDown={e => e.key === "Enter" && darEdicao(emailEditor.match(/[^\s<>]+@[^\s<>]+/)?.[0])}
+                    placeholder="Nome ou e-mail de um membro…" className="flex-1 min-w-0 px-2 py-1.5 text-sm border border-slate-200 rounded bg-white outline-none focus:border-blue-400" />
+                  <datalist id="lista-membros-editor">
+                    {membros.filter(m => !(currentExp.editoresEmail || []).includes(m.email)).map(m => <option key={m.email} value={m.email}>{m.nome || m.email}</option>)}
+                  </datalist>
+                  <button onClick={() => darEdicao(emailEditor.match(/[^\s<>]+@[^\s<>]+/)?.[0])} disabled={!/@/.test(emailEditor)} className="text-sm bg-blue-700 hover:bg-blue-800 disabled:opacity-50 text-white px-3 rounded-lg font-medium whitespace-nowrap">Dar edição</button>
+                </div>
+              ) : (
+                <p className="text-xs text-slate-500">Só o dono do experimento ou um gestor pode dar edição a outras pessoas.</p>
+              )}
+              {isOwnerCurrent && emailEditor && /@/.test(emailEditor) && !membros.some(m => m.email === emailEditor.trim().toLowerCase()) && <p className="text-[11px] text-amber-700 mt-1">Esse e-mail não está na lista de membros. {gestorMembros ? "Inclua-o em Membros do projeto (menu) antes de dar edição." : "Peça a um gestor para incluí-lo na lista."}</p>}
+              {((currentExp.editoresEmail || []).length > 0 || (currentExp.editors || []).length > 0) && (
+                <div className="mt-3">
+                  <div className="text-[11px] font-semibold text-slate-500 uppercase tracking-wide mb-1">Editores</div>
+                  <div className="flex flex-wrap gap-1.5">
+                    {(currentExp.editoresEmail || []).map(e => (<span key={e} title={e} className="flex items-center gap-1 text-xs bg-blue-50 text-blue-800 rounded-full pl-2 pr-1 py-0.5">{nomeDoEmail(e)}{isOwnerCurrent && <button onClick={() => tirarEdicao(e)} aria-label={`Tirar a edição de ${nomeDoEmail(e)}`} className="hover:text-rose-500"><X size={12} /></button>}</span>))}
+                    {(currentExp.editors || []).map(uid => { const p = profilesList.find(x => x.uid === uid); return (<span key={uid} className="flex items-center gap-1 text-xs bg-blue-50 text-blue-800 rounded-full pl-2 pr-1 py-0.5">{p?.name || uid.slice(0, 6)}{isOwnerCurrent && <button onClick={() => removeEditor(uid)} aria-label={`Tirar a edição de ${p?.name || "esta pessoa"}`} className="hover:text-rose-500"><X size={12} /></button>}</span>); })}
+                  </div>
+                </div>
+              )}
+            </>)}
           </section>
+
+          <Comentarios expId={currentExp?.id} uid={currentUser?.uid} podeModerar={isOwnerCurrent} />
+          <Historico expId={currentExp?.id} />
 
         </div>)}
       </main>
@@ -957,8 +1057,8 @@ export default function App() {
       {showSaves && (<div className="fixed inset-0 bg-black/40 flex items-center justify-center p-4 z-50" onClick={() => setShowSaves(false)}><div className="bg-white rounded-2xl shadow-xl w-full max-w-lg p-5 max-h-[82vh] flex flex-col" onClick={e => e.stopPropagation()}>
         <div className="flex items-center justify-between mb-3"><h3 className="font-bold text-slate-800 flex items-center gap-2"><Users size={18} className="text-blue-700" /> Experimentos do time</h3><button onClick={() => setShowSaves(false)} className="text-slate-400 hover:text-slate-600"><X size={18} /></button></div>
         <div className="flex gap-1.5 mb-3 text-xs">{[["todos", "Todos"], ["meus", "Meus"]].map(([k, lb]) => <button key={k} onClick={() => setListFilter(k)} className={`px-3 py-1 rounded-full font-medium ${listFilter === k ? "bg-blue-700 text-white" : "bg-slate-100 text-slate-600"}`}>{lb}</button>)}</div>
-        {(() => { const lst = cloudList.filter(x => listFilter === "meus" ? (x.ownerId === currentUser?.uid || (x.editors || []).includes(currentUser?.uid)) : true); return lst.length === 0 ? <p className="text-sm text-slate-500 py-6 text-center">Nenhum experimento ainda. Salve o primeiro pelo botão de salvar.</p> : (
-          <ul className="space-y-2 overflow-auto">{lst.map(x => { const mine = x.ownerId === currentUser?.uid; const editable = isAdmin || mine || (x.editors || []).includes(currentUser?.uid); const dt = x.updatedAt?.toDate ? x.updatedAt.toDate().toLocaleString("pt-BR", { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" }) : ""; return (
+        {(() => { const lst = cloudList.filter(x => listFilter === "meus" ? cloud.canEdit(x, currentUser?.uid, false) : true); return lst.length === 0 ? <p className="text-sm text-slate-500 py-6 text-center">Nenhum experimento ainda. Salve o primeiro pelo botão de salvar.</p> : (
+          <ul className="space-y-2 overflow-auto">{lst.map(x => { const mine = x.ownerId === currentUser?.uid; const editable = cloud.canEdit(x, currentUser?.uid, isAdmin); const dt = x.updatedAt?.toDate ? x.updatedAt.toDate().toLocaleString("pt-BR", { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" }) : ""; return (
             <li key={x.id} className="flex items-center gap-2 border border-slate-200 rounded-lg p-2.5">
               <button onClick={() => openExperiment(x)} className="flex-1 text-left min-w-0">
                 <div className="text-sm font-medium text-slate-800 truncate">{x.title}</div>
@@ -977,6 +1077,7 @@ export default function App() {
                 </div>
               </button>
               <div className="flex flex-col gap-1 shrink-0">
+                <button onClick={() => copiarLink(x.id)} title="Copiar link do experimento" className="text-slate-400 hover:text-blue-600 p-1"><Link2 size={15} /></button>
                 <button onClick={() => duplicarComoModelo(x)} title="Duplicar como modelo (sem os dados preenchidos)" className="text-slate-400 hover:text-blue-600 p-1"><Copy size={15} /></button>
                 {(isAdmin || mine) && <button onClick={() => removeExperiment(x)} title="Excluir" className="text-slate-300 hover:text-rose-500 p-1"><Trash2 size={15} /></button>}
               </div>

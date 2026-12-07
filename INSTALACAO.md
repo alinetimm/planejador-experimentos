@@ -60,6 +60,37 @@ navegador ── token Google de quem anexa ──► Google Drive
 Para usar outra pasta raiz, defina `VITE_DRIVE_FOLDER_ID` nas variáveis de ambiente da Vercel
 (ou num `.env` local) e faça um novo deploy. O id é o trecho depois de `/folders/` na URL.
 
+## 2b. Aviso ao time (ensaio planejado)
+
+Antes do ensaio, a etapa **Sobre** tem a seção **Avisar o time**. Ela manda a todos da lista
+de membros onde, quando e o que vai ser feito, para quem quiser ir assistir. O aviso sai como
+**convite do Google Agenda**, criado na agenda de quem publica: o Google manda o e-mail e o
+ensaio aparece na agenda de cada pessoa. Os convidados não veem os e-mails uns dos outros.
+Sem servidor e sem custo (plano Spark).
+
+- Exige: nome, o que vai ser feito, local, data e hora de início. Duração e "para quem for
+  acompanhar" são opcionais e vão no texto.
+- Se local, data, hora ou descrição mudarem depois do envio, a seção oferece **enviar
+  atualização** (o Google avisa os convidados da mudança). Só quem publicou pode atualizar,
+  porque o evento está na agenda dessa pessoa.
+- Na primeira vez, a janela do Google pede acesso à agenda (escopo `calendar.events`, só
+  eventos): **marque a caixa do Google Agenda**.
+
+Configuração, uma vez:
+
+1. **Ativar a Google Calendar API** no projeto:
+   ```bash
+   gcloud services enable calendar-json.googleapis.com --project hydrone-6ca76
+   ```
+2. **Dar a você o papel de gestor**: Firebase Console › Firestore › `profiles` › seu documento
+   › campo `role` = `admin`. (Alternativa: custom claim `admin`, que também vale.) Saia e
+   entre de novo no app.
+3. **Cadastrar a lista de membros**: menu › **Membros do projeto** › colar a lista como sai
+   do Gmail (`Nome <email>, email, …`) › Adicionar à lista. Ela fica em `membros/` no
+   Firestore, **não no código** (o repositório é público).
+4. **Publicar as regras** (`firebase deploy --only firestore:rules`): a lista só é lida por
+   quem está nela ou é gestor. Quem publica o aviso precisa estar na lista.
+
 ## 3. Schema
 
 ### `experiments/{id}`
@@ -89,6 +120,27 @@ Para usar outra pasta raiz, defina `VITE_DRIVE_FOLDER_ID` nas variáveis de ambi
   driveAttachments: [ { fileId, name, mimeType, webViewLink } ],
   createdAt, updatedAt,
 }
+```
+
+Campos do aviso e das equipes no mesmo doc:
+
+```js
+{
+  equipe: "prototipacao",        // prototipacao | autonomia | inspecao
+  horaInicio: "14:00", local: "Tanque NAUTEC",
+  aviso: {                       // só existe depois do primeiro envio
+    eventoId, link,              // evento na agenda de quem publicou
+    convidados: 31, publicadoPor, publicadoPorUid,
+    assinatura,                  // o que foi comunicado; se mudar, oferece atualização
+    data, horaInicio, enviadoEm,
+  },
+}
+```
+
+### `membros/{email em minúsculas}`
+
+```js
+{ email, nome, adicionadoEm }
 ```
 
 ### `experiments/{id}/attachments/{id}`

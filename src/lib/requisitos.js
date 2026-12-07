@@ -1,5 +1,6 @@
 // Biblioteca de requisitos do Planejador de Experimentos Hydrone.
-// Cada bloco pertence a uma categoria de experimento (categoria: "manobra" | "bancada" | "veiculo").
+// Cada bloco pertence a uma categoria de experimento (categoria: "manobra" | "bancada" | "veiculo"),
+// e cada categoria a uma equipe (EQUIPES).
 // Cada item tem uma explicação simples (sempre visível) e um detalhe técnico
 // (escondido atrás do botão "detalhe técnico"): o que ele gera e por que importa.
 //
@@ -50,28 +51,48 @@ export function opcoesDe(item) {
   return RESPOSTAS[r]?.padrao || [];
 }
 
+// Equipes do projeto. Cada categoria de experimento pertence a uma equipe; a tela
+// escolhe a equipe primeiro e mostra só as categorias dela. Equipe sem categorias
+// aparece como "em preparação" até o checklist dela ser definido.
+export const EQUIPES = [
+  { id: "prototipacao", label: "Prototipação", descricao: "Bancada de propulsão e experimentos de campo com o veículo." },
+  { id: "autonomia", label: "Autonomia", descricao: "Ensaios de software: simulação, hardware no laço e autonomia em campo." },
+  { id: "inspecao", label: "Inspeção e monitoramento", descricao: "Sensores, carga útil e qualidade dos dados de inspeção." },
+];
+
 // Categorias de experimento — cada bloco da biblioteca pertence a uma delas.
+// `oculta`: não é oferecida para experimento novo, mas experimentos antigos dela
+// continuam abrindo com os próprios blocos (o id segue gravado nos bundles salvos).
 export const CATEGORIAS = [
   {
     id: "manobra",
+    equipe: "prototipacao",
+    oculta: true,
     label: "Manobra de pouso",
     descricao: "Impacto do pouso, resposta do casco e sincronismo entre controladoras.",
     icone: "Waves",
   },
   {
     id: "bancada",
+    equipe: "prototipacao",
     label: "Bancada de propulsão bimodal",
     descricao: "Empuxo, torque, corrente e eficiência dos propulsores na bancada.",
     icone: "Gauge",
   },
   {
     id: "veiculo",
+    equipe: "prototipacao",
     label: "Experimento de campo",
     descricao: "Consumo e telemetria da missão híbrida, etapa por etapa.",
     icone: "Rocket",
   },
 ];
-export const CATEGORIA_PADRAO = "manobra";
+export const CATEGORIA_PADRAO = "bancada";
+// Blocos e bundles salvos antes de existirem categorias eram todos de manobra de pouso.
+export const CATEGORIA_LEGADA_SEM_ID = "manobra";
+export const categoriaMeta = (id) => CATEGORIAS.find(c => c.id === id) || CATEGORIAS.find(c => c.id === CATEGORIA_PADRAO);
+export const equipeDaCategoria = (id) => categoriaMeta(id).equipe;
+export const equipeMeta = (id) => EQUIPES.find(e => e.id === id) || EQUIPES[0];
 
 // Fases da missão híbrida do Hydrone-J (categoria "veiculo"). Substitui o seletor de
 // modo voo/sub/os-dois só nessa categoria — o meio (aéreo/subaquático) de cada item é
@@ -954,7 +975,7 @@ export const ORDEM_SUGERIDA = {
 const STORAGE_KEY = "hep:requisitos:v1";
 
 function comCategoria(bloco) {
-  return bloco.categoria ? bloco : { ...bloco, categoria: CATEGORIA_PADRAO };
+  return bloco.categoria ? bloco : { ...bloco, categoria: CATEGORIA_LEGADA_SEM_ID };
 }
 
 export function loadBlocos() {

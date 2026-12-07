@@ -5,7 +5,7 @@ import {
 } from "firebase/auth";
 import {
   collection, doc, getDoc, getDocs, setDoc, addDoc, updateDoc, deleteDoc,
-  query, orderBy, onSnapshot, serverTimestamp, arrayUnion, arrayRemove,
+  query, orderBy, onSnapshot, serverTimestamp, arrayUnion, arrayRemove, writeBatch,
 } from "firebase/firestore";
 import { normalizarVacuo, migrarCategoria } from "./lib/vacuo";
 
@@ -36,6 +36,13 @@ export async function isAdminAsync() {
   if (!u) return false;
   const t = await u.getIdTokenResult();
   return t.claims.admin === true;
+}
+
+/** Pode editar a lista de membros: custom claim de admin ou `role: "admin"` no perfil (ver firestore.rules). */
+export async function podeGerenciarMembros() {
+  if (await isAdminAsync()) return true;
+  const u = auth.currentUser;
+  return !!u && (await getProfile(u.uid))?.role === "admin";
 }
 
 // (Opcional) Magic link por e-mail. Requer habilitar "Email link" no console
@@ -98,6 +105,8 @@ function expSummary(d) {
     id: d.id, title: x.title, modo: migrarCategoria(x.modo), kind: x.kind,
     responsavel: x.responsavel || "", data: x.data || "", resumoModo: x.resumoModo || "",
     statusEstanqueidade: x.statusEstanqueidade || null,
+    equipe: x.equipe || "prototipacao", horaInicio: x.horaInicio || "", local: x.local || "",
+    aviso: x.aviso || null,
     ownerId: x.ownerId, ownerName: x.ownerName, editors: x.editors || [],
     createdAt: x.createdAt, updatedAt: x.updatedAt,
   };
@@ -129,11 +138,12 @@ export async function getExperiment(id) {
 // title/modo/kind ficam no topo do doc para alimentar a lista sem baixar o bundle inteiro.
 // `testeVacuo` é gravado DESNORMALIZADO (números, não strings) além de dentro do
 // bundle, para consultas por vazamento sem abrir o bundle.
-export async function saveExperiment({ id, title, modo, kind, responsavel, data, resumoModo, bundle }) {
+export async function saveExperiment({ id, title, modo, kind, responsavel, data, resumoModo, bundle, equipe, horaInicio, local }) {
   const bundleJson = JSON.stringify(bundle ?? {});
   const vacuo = normalizarVacuo(bundle?.testeVacuo);
   const campos = {
     title, modo, kind, responsavel, data, resumoModo, bundleJson,
+    equipe: equipe || "prototipacao", horaInicio: horaInicio || "", local: local || "",
     testeVacuo: vacuo,
     statusEstanqueidade: vacuo ? vacuo.statusEstanqueidade : null,
     updatedAt: serverTimestamp(),
@@ -156,6 +166,11 @@ export async function saveExperiment({ id, title, modo, kind, responsavel, data,
 
 export function deleteExperiment(id) { return deleteDoc(doc(db, "experiments", id)); }
 
+/** Registra no experimento que o aviso ao time saiu (ou foi atualizado). */
+export function registrarAviso(expId, aviso) {
+  return updateDoc(doc(db, "experiments", expId), { aviso: { ...aviso, enviadoEm: serverTimestamp() } });
+}
+
 // Conceder / revogar permissão de edição a outro usuário (só owner/admin pelas regras).
 export function grantEditor(expId, uid) {
   return updateDoc(doc(db, "experiments", expId), { editors: arrayUnion(uid) });
@@ -169,6 +184,109 @@ export function canEdit(exp, uid, admin) {
   if (!uid) return false;
   if (admin) return true;
   return exp.ownerId === uid || (exp.editors || []).includes(uid);
+}
+
+// ──────────────────────── MEMBROS DO PROJETO ────────────────────────
+// membros/{email em minúsculas} = { email, nome, adicionadoEm }. É a lista de quem
+// recebe o aviso de ensaio planejado. Fica no Firestore (e não no código, que é
+// público) e só membros e admins a leem; só admin escreve (ver firestore.rules).
+
+const membrosCol = () => collection(db, "membros");
+
+export function watchMembros(callback, onErro) {
+  return onSnapshot(query(membrosCol(), orderBy("email")),
+    (qs) => callback(qs.docs.map((d) => d.data())),
+    (e) => { callback([]); onErro?.(e); });
+}
+
+/** Adiciona (ou atualiza o nome de) cada { email, nome }. Em lotes de 400 para caber no limite de 500 do batch. */
+export async function adicionarMembros(lista) {
+  for (let i = 0; i < lista.length; i += 400) {
+    const lote = writeBatch(db);
+    lista.slice(i, i + 400).forEach(({ email, nome }) => {
+      const e = email.toLowerCase();
+      lote.set(doc(db, "membros", e), { email: e, nome: nome || "", adicionadoEm: serverTimestamp() }, { merge: true });
+    });
+    await lote.commit();
+  }
+}
+
+export function removerMembro(email) { return deleteDoc(doc(db, "membros", email.toLowerCase())); }
+
+// ──────────────────────── AVISO NO GOOGLE CALENDAR ────────────────────────
+// O convite sai da agenda de quem publica, com os membros como convidados e
+// sendUpdates=all: o Google manda o e-mail e põe o ensaio na agenda de cada um.
+// Os convidados não veem os e-mails uns dos outros (guestsCanSeeOtherGuests).
+// Só o escopo de eventos é pedido — o app não lê o resto da agenda.
+
+const AGENDA_SCOPE = "https://www.googleapis.com/auth/calendar.events";
+const AGENDA_API = "https://www.googleapis.com/calendar/v3/calendars/primary/events";
+let tokenAgenda = null;   // { valor, expiraEm } — só em memória, como o do Drive
+const agendaConectada = () => !!tokenAgenda && Date.now() < tokenAgenda.expiraEm;
+
+/** Garante o acesso à agenda. Pode abrir o popup do Google: chame direto de um clique. */
+export async function garantirAgenda() {
+  if (!agendaConectada()) await conectarAgenda();
+}
+
+async function conectarAgenda() {
+  const u = auth.currentUser;
+  if (!u?.providerData.some(p => p.providerId === "google.com")) throw new Error("para avisar o time, entre no app com a conta Google.");
+  const provider = new GoogleAuthProvider();
+  provider.addScope(AGENDA_SCOPE);
+  provider.setCustomParameters({ login_hint: u.email || "" });
+  const res = await reauthenticateWithPopup(u, provider);
+  const cred = GoogleAuthProvider.credentialFromResult(res);
+  if (!cred?.accessToken) throw new Error("o Google não devolveu o acesso à agenda.");
+  tokenAgenda = { valor: cred.accessToken, expiraEm: Date.now() + 55 * 60_000 };
+}
+
+/**
+ * Cria o convite (ou, com `eventoId`, atualiza o existente — os convidados recebem
+ * o aviso da mudança). Precisa ser chamado a partir de um clique: pode abrir o popup do Google.
+ * `aviso` vem de lib/aviso.montarAviso; `convidados` é a lista de e-mails.
+ */
+export async function publicarAvisoNoCalendar({ aviso, convidados, fuso, eventoId }) {
+  if (!agendaConectada()) await conectarAgenda();
+  const corpo = {
+    summary: aviso.titulo,
+    location: aviso.local,
+    description: aviso.texto,
+    start: { dateTime: aviso.inicio, timeZone: fuso },
+    end: { dateTime: aviso.fim, timeZone: fuso },
+    attendees: convidados.map((email) => ({ email })),
+    guestsCanSeeOtherGuests: false,
+    guestsCanInviteOthers: false,
+    reminders: { useDefault: true },
+  };
+  const url = new URL(eventoId ? `${AGENDA_API}/${encodeURIComponent(eventoId)}` : AGENDA_API);
+  url.searchParams.set("sendUpdates", "all");
+  const r = await fetch(url, {
+    method: eventoId ? "PATCH" : "POST",
+    headers: { Authorization: `Bearer ${tokenAgenda.valor}`, "Content-Type": "application/json" },
+    body: JSON.stringify(corpo),
+  });
+  if (!r.ok) {
+    let msg = "";
+    try { msg = (await r.json()).error?.message || ""; } catch { /* sem JSON */ }
+    if (r.status === 401) tokenAgenda = null;
+    const e = new Error(msg || `o Google Calendar respondeu HTTP ${r.status}.`);
+    e.status = r.status;
+    throw e;
+  }
+  const ev = await r.json();
+  return { eventoId: ev.id, link: ev.htmlLink || "" };
+}
+
+/** Mensagem legível para falhas ao publicar o aviso. */
+export function explicarErroAviso(e) {
+  if (e?.code === "auth/popup-blocked") return "o navegador bloqueou a janela do Google — libere popups para este site.";
+  if (e?.code === "auth/popup-closed-by-user" || e?.code === "auth/cancelled-popup-request") return "a janela do Google foi fechada antes de liberar o acesso à agenda.";
+  if (e?.code === "auth/user-mismatch") return "escolha na janela do Google a mesma conta com que você entrou no app.";
+  if (e?.status === 403 && /scope|insufficient/i.test(e.message)) return "o acesso à agenda não foi liberado — marque a caixa do Google Agenda na janela do Google.";
+  if (e?.status === 403 && /not been used|disabled/i.test(e.message)) return "a Google Calendar API não está ativada no projeto (veja INSTALACAO.md).";
+  if (e?.status === 404) return "o evento anterior não existe mais na sua agenda — quem publicou o aviso pode tê-lo apagado.";
+  return e?.message || String(e);
 }
 
 // ──────────────────────── ANEXOS ────────────────────────

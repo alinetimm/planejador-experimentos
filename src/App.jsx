@@ -3,10 +3,12 @@ import {
   Waves, Gauge, Rocket, ClipboardList, ClipboardCheck, Plus, Trash2, ChevronDown,
   User, LogOut, Save, FolderOpen, RotateCcw, AlertTriangle, X, FileText,
   DownloadCloud, FunctionSquare, Pencil, ArrowLeft, LogIn, Users, Share2, Lock, Copy, CloudUpload, Menu,
+  Megaphone, CalendarClock, ExternalLink, UserPlus, Loader2, Send, CheckCircle2, Circle,
 } from "lucide-react";
 import * as cloud from "./cloud";
 import { download, toCSV } from "./lib/stats";
-import { loadBlocos, saveBlocos, resetBlocos, novoItemVazio, novoBlocoVazio, ORDEM_SUGERIDA, RESPOSTAS, respostaDe, opcoesDe, CATEGORIAS, CATEGORIA_PADRAO, FASES_MISSAO, novaLinhaPlanilha } from "./lib/requisitos";
+import { loadBlocos, saveBlocos, resetBlocos, novoItemVazio, novoBlocoVazio, ORDEM_SUGERIDA, RESPOSTAS, respostaDe, opcoesDe, CATEGORIAS, CATEGORIA_PADRAO, CATEGORIA_LEGADA_SEM_ID, categoriaMeta, EQUIPES, equipeMeta, equipeDaCategoria, FASES_MISSAO, novaLinhaPlanilha } from "./lib/requisitos";
+import { camposFaltandoNoAviso, montarAviso, assinaturaDoAviso, lerListaDeMembros, DURACAO_PADRAO_MIN, FUSO } from "./lib/aviso";
 import AnalisarDados from "./AnalisarDados";
 import TesteVacuo from "./TesteVacuo";
 import Finalizar from "./Finalizar";
@@ -16,9 +18,12 @@ import { VACUO_DEF, exigeTesteVacuo, migrarCategoria, statusEstanqueidade, queda
 
 // Data local: toISOString é UTC e, depois das 21h no Brasil, já devolve o dia seguinte.
 const today = () => { const d = new Date(); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`; };
-const META_DEF = { nome: "", descricao: "", responsavel: "", data: today(), equipamento: "", local: "", notas: "", modoEnsaio: "os_dois", fases: [] };
+const META_DEF = { nome: "", descricao: "", responsavel: "", data: today(), horaInicio: "", duracaoMin: DURACAO_PADRAO_MIN, equipamento: "", local: "", orientacoes: "", notas: "", modoEnsaio: "os_dois", fases: [] };
 const ICONES_CATEGORIA = { Waves, Gauge, Rocket };
-const categoriaMeta = (id) => CATEGORIAS.find(c => c.id === id) || CATEGORIAS[0];
+const quandoFoi = (t) => { const d = t?.toDate ? t.toDate() : t instanceof Date ? t : null; return d ? d.toLocaleString("pt-BR", { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" }) : ""; };
+// Campos que o convite exige: [rótulo de camposFaltandoNoAviso, id do campo na tela].
+const CAMPOS_CONVITE = [["nome do experimento", "campo-nome-experimento"], ["o que vai ser feito", "campo-descricao"], ["local", "campo-local"], ["data", "campo-data"], ["hora de início", "campo-hora"]];
+const dataBr = (iso) => { const [a, m, d] = String(iso || "").split("-"); return a && m && d ? `${d}/${m}` : ""; };
 const MODOS_ENSAIO = [{ id: "voo", label: "Voo" }, { id: "sub", label: "Subaquático" }, { id: "os_dois", label: "Os dois" }];
 const modoMeta = (id) => MODOS_ENSAIO.find(m => m.id === id) || MODOS_ENSAIO[2];
 // Conjunto de meios (voo/sub) ativos: para o Hydrone-J vem das fases marcadas (vazio = missão
@@ -65,6 +70,17 @@ export default function App() {
   const [cloudList, setCloudList] = useState([]);
   const [currentExp, setCurrentExp] = useState(null);
   const [profilesList, setProfilesList] = useState([]);
+  const [membros, setMembros] = useState([]);
+  // null = lida sem erro; senão o código do erro do Firestore (ex.: "permission-denied").
+  const [erroMembros, setErroMembros] = useState(null);
+  const [showMembros, setShowMembros] = useState(false);
+  const [gestorMembros, setGestorMembros] = useState(false);
+  const [listaColada, setListaColada] = useState("");
+  const [showAviso, setShowAviso] = useState(false);
+  const [publicandoAviso, setPublicandoAviso] = useState(false);
+  const [emailTeste, setEmailTeste] = useState("");
+  const [enviandoTeste, setEnviandoTeste] = useState(false);
+  const [testeEnviado, setTesteEnviado] = useState(null);   // { email, link }
   const [busy, setBusy] = useState(false);
   const [menuAberto, setMenuAberto] = useState(false);
   useEffect(() => {
@@ -107,7 +123,7 @@ export default function App() {
   const applyBundle = (b) => {
     setMeta(b?.meta ? { ...META_DEF, ...b.meta } : { ...META_DEF });
     // migrarCategoria mantém compatíveis os bundles salvos antes da renomeação.
-    setCategoriaAtiva(migrarCategoria(b?.categoria) || CATEGORIA_PADRAO);
+    setCategoriaAtiva(migrarCategoria(b?.categoria) || (b ? CATEGORIA_LEGADA_SEM_ID : CATEGORIA_PADRAO));
     setSelecionados(new Set(b?.selecionados || []));
     setEnsaioRows(b?.ensaioRows || []);
     setSessaoValores(b?.sessaoValores || {});
@@ -126,7 +142,8 @@ export default function App() {
       if (user) {
         setCurrentUser({ uid: user.uid, name: user.displayName || (user.email || "").split("@")[0] || "Sem nome", email: user.email || "", photoURL: user.photoURL || "" });
         try { setIsAdmin(await cloud.isAdminAsync()); } catch { setIsAdmin(false); }
-      } else { setCurrentUser(null); setIsAdmin(false); setCurrentExp(null); }
+        try { setGestorMembros(await cloud.podeGerenciarMembros()); } catch { setGestorMembros(false); }
+      } else { setCurrentUser(null); setIsAdmin(false); setGestorMembros(false); setCurrentExp(null); }
     });
     return unsub;
   }, []);
@@ -137,6 +154,12 @@ export default function App() {
     cloud.listProfiles().then(setProfilesList).catch(() => {});
     return unsub;
   }, [currentUser]);
+  // Assina de novo quando a pessoa vira gestora: um listener recusado pelas regras não volta sozinho.
+  useEffect(() => {
+    if (!currentUser) { setMembros([]); return; }
+    setErroMembros(null);
+    return cloud.watchMembros((lista) => { setMembros(lista); if (lista.length) setErroMembros(null); }, (e) => setErroMembros(e?.code || "erro"));
+  }, [currentUser, gestorMembros]);
 
   const doLogin = async () => { setBusy(true); try { await cloud.signInGoogle(); } catch { flash("Falha no login com Google"); } setBusy(false); };
   const switchUser = async () => { try { await cloud.signOutUser(); } catch {} setCurrentExp(null); applyBundle(null); setStep(1); };
@@ -163,8 +186,8 @@ export default function App() {
     setBusy(true);
     try {
       const b = bundle();
-      const id = await cloud.saveExperiment({ id: currentExp?.id, title: t, modo: categoriaAtiva, kind: "protocolo", responsavel: meta.responsavel || "", data: meta.data || "", resumoModo: resumoModoFases(categoriaAtiva, meta), bundle: { ...b, meta: { ...b.meta, nome: t } } });
-      setCurrentExp(prev => ({ id, title: t, ownerId: prev?.ownerId || currentUser.uid, ownerName: prev?.ownerName || currentUser.name, editors: prev?.editors || [], folhaPdf: prev?.id === id ? prev.folhaPdf : undefined }));
+      const id = await cloud.saveExperiment({ id: currentExp?.id, title: t, modo: categoriaAtiva, kind: "protocolo", responsavel: meta.responsavel || "", data: meta.data || "", resumoModo: resumoModoFases(categoriaAtiva, meta), equipe: equipeDaCategoria(categoriaAtiva), horaInicio: meta.horaInicio || "", local: (meta.local || "").trim(), bundle: { ...b, meta: { ...b.meta, nome: t } } });
+      setCurrentExp(prev => ({ id, title: t, ownerId: prev?.ownerId || currentUser.uid, ownerName: prev?.ownerName || currentUser.name, editors: prev?.editors || [], folhaPdf: prev?.id === id ? prev.folhaPdf : undefined, aviso: prev?.id === id ? prev.aviso : undefined }));
       flash("Salvo na nuvem");
       return { id, title: t };
     } catch { flash("Não foi possível salvar (sem permissão?)"); return null; }
@@ -177,7 +200,7 @@ export default function App() {
     try {
       const full = await cloud.getExperiment(summary.id);
       if (full?.bundle) applyBundle({ ...full.bundle, meta: { ...full.bundle.meta, nome: full.bundle.meta?.nome || (full.title !== "Sem título" ? full.title : "") || "" } });
-      setCurrentExp({ id: full.id, title: full.title, ownerId: full.ownerId, ownerName: full.ownerName, editors: full.editors || [], folhaPdf: full.folhaPdf });
+      setCurrentExp({ id: full.id, title: full.title, ownerId: full.ownerId, ownerName: full.ownerName, editors: full.editors || [], folhaPdf: full.folhaPdf, aviso: full.aviso || undefined });
       setStep(1); flash(`"${full.title}" aberto${cloud.canEdit({ ownerId: full.ownerId, editors: full.editors }, currentUser?.uid, isAdmin) ? "" : " (somente leitura)"}`);
     } catch { flash("Erro ao abrir o experimento"); }
     setBusy(false); setShowSaves(false);
@@ -204,6 +227,81 @@ export default function App() {
   };
   const addEditor = async (uid) => { if (!currentExp?.id || !uid) return; try { await cloud.grantEditor(currentExp.id, uid); setCurrentExp(p => ({ ...p, editors: [...(p.editors || []), uid] })); flash("Permissão concedida"); } catch { flash("Sem permissão"); } };
   const removeEditor = async (uid) => { try { await cloud.revokeEditor(currentExp.id, uid); setCurrentExp(p => ({ ...p, editors: (p.editors || []).filter(x => x !== uid) })); } catch {} };
+
+  // ── Aviso ao time (convite do Google Calendar, antes do ensaio) ──
+  const avisoAtual = currentExp?.aviso || null;
+  const avisoDesatualizado = !!avisoAtual && avisoAtual.assinatura !== assinaturaDoAviso(meta);
+  const avisoDeOutraPessoa = !!avisoAtual && avisoAtual.publicadoPorUid !== currentUser?.uid;
+  const convidadosAviso = membros.map(m => m.email).filter(e => e && e !== (currentUser?.email || "").toLowerCase());
+  const camposFaltando = camposFaltandoNoAviso(meta);
+  const previaAviso = camposFaltando.length ? null : montarAviso(meta, {
+    categoria: categoriaMeta(categoriaAtiva).label, modo: resumoModoFases(categoriaAtiva, meta),
+    responsavel: meta.responsavel, quemPublicou: currentUser?.name, link: window.location.origin,
+  });
+  const abrirAviso = () => {
+    if (camposFaltando.length) {
+      flash(`Para enviar o convite, preencha: ${camposFaltando.join(", ")}`, 5000);
+      const id = CAMPOS_CONVITE.find(([r]) => camposFaltando.includes(r))?.[1];
+      const el = id && document.getElementById(id); el?.scrollIntoView({ behavior: "smooth", block: "center" }); el?.focus();
+      return;
+    }
+    if (!convidadosAviso.length) {
+      const eu = currentUser?.email || "sua conta";
+      flash(erroMembros === "permission-denied"
+        ? (gestorMembros
+          ? "O Firestore recusou a leitura da lista de membros: publique as regras novas (firebase deploy --only firestore:rules)."
+          : `Não deu para ler a lista de membros com ${eu}. Ou esse e-mail ainda não foi cadastrado em Membros do projeto, ou as regras novas não foram publicadas.`)
+        : erroMembros ? `Não deu para ler a lista de membros (${erroMembros}).`
+        : gestorMembros ? "A lista de membros está vazia: cadastre-a em Membros do projeto, no menu." : "A lista de membros está vazia: peça a um gestor para cadastrá-la.", 8000);
+      return;
+    }
+    if (avisoDeOutraPessoa) { flash(`Só ${avisoAtual.publicadoPor || "quem publicou"} pode atualizar este aviso (o evento está na agenda dessa pessoa)`, 5000); return; }
+    setShowAviso(true);
+  };
+  const publicarAviso = async () => {
+    setPublicandoAviso(true);
+    try {
+      // A janela do Google precisa abrir ainda dentro do clique: conecta antes de salvar.
+      await cloud.garantirAgenda();
+      const salvo = await persist();
+      if (!salvo) return;
+      const { eventoId, link } = await cloud.publicarAvisoNoCalendar({ aviso: previaAviso, convidados: convidadosAviso, fuso: FUSO, eventoId: avisoAtual?.eventoId });
+      const registro = { eventoId, link, convidados: convidadosAviso.length, publicadoPor: currentUser.name, publicadoPorUid: currentUser.uid, assinatura: assinaturaDoAviso(meta), data: meta.data, horaInicio: meta.horaInicio };
+      await cloud.registrarAviso(salvo.id, registro);
+      setCurrentExp(p => (p ? { ...p, aviso: { ...registro, enviadoEm: new Date() } } : p));
+      setShowAviso(false);
+      flash(avisoAtual ? "Atualização enviada ao time" : `Aviso enviado a ${convidadosAviso.length} pessoas`, 4000);
+    } catch (e) { flash(`Não foi possível avisar o time: ${cloud.explicarErroAviso(e)}`, 7000); }
+    finally { setPublicandoAviso(false); }
+  };
+  // Teste: mesmo convite, marcado [TESTE], para um único endereço. Não salva o
+  // experimento nem registra aviso — os membros não recebem nada.
+  const emailTesteValido = /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(emailTeste.trim());
+  const enviarTeste = async () => {
+    if (!gestorMembros || !emailTesteValido || !previaAviso) return;
+    setEnviandoTeste(true);
+    try {
+      await cloud.garantirAgenda();
+      const email = emailTeste.trim().toLowerCase();
+      const { link } = await cloud.publicarAvisoNoCalendar({
+        aviso: { ...previaAviso, titulo: `[TESTE] ${previaAviso.titulo}`, texto: `ESTE É UM CONVITE DE TESTE — só você recebeu.\n\n${previaAviso.texto}` },
+        convidados: [email], fuso: FUSO,
+      });
+      setTesteEnviado({ email, link });
+    } catch (e) { flash(`Não foi possível enviar o teste: ${cloud.explicarErroAviso(e)}`, 7000); }
+    finally { setEnviandoTeste(false); }
+  };
+
+  const lidosDaLista = lerListaDeMembros(listaColada);
+  const salvarMembrosColados = async () => {
+    if (!lidosDaLista.length) return;
+    try { await cloud.adicionarMembros(lidosDaLista); flash(`${lidosDaLista.length} membros salvos`); setListaColada(""); }
+    catch (e) { flash(e?.code === "permission-denied" ? "O Firestore recusou: publique as regras novas e confira se seu perfil tem role \"admin\"" : "Não foi possível salvar a lista", 7000); }
+  };
+  const tirarMembro = async (m) => {
+    if (!window.confirm(`Tirar ${m.nome || m.email} da lista? Essa pessoa deixa de receber os avisos.`)) return;
+    try { await cloud.removerMembro(m.email); } catch { flash("Sem permissão para editar a lista (só admin)"); }
+  };
 
   const exportJSON = () => download(`protocolo_${(currentUser?.name || "user").replace(/\s/g, "_")}.json`, JSON.stringify({ app: "hydrone-protocolo", user: currentUser?.name, state: bundle() }, null, 2), "application/json");
   const importJSON = (e) => { const f = e.target.files[0]; if (!f) return; const r = new FileReader(); r.onload = () => { try { const d = JSON.parse(r.result); if (d.state) { setCurrentExp(null); applyBundle(d.state); flash("Protocolo importado (rascunho novo)"); } } catch { flash("Arquivo inválido"); } }; r.readAsText(f); };
@@ -258,7 +356,7 @@ export default function App() {
 
   // ── Plano gerado a partir do que foi marcado, sempre restrito à categoria ativa ──
   const meiosAtivos = meiosAtivosDe(categoriaAtiva, meta);
-  const blocosAtivos = useMemo(() => blocos.filter(b => (b.categoria || CATEGORIA_PADRAO) === categoriaAtiva)
+  const blocosAtivos = useMemo(() => blocos.filter(b => (b.categoria || CATEGORIA_LEGADA_SEM_ID) === categoriaAtiva)
     .map(b => ({ ...b, itens: b.itens.filter(i => itemAplicaAosMeios(i, meiosAtivos)) })), [blocos, categoriaAtiva, meiosAtivos.join(",")]);
   const selectedFlat = useMemo(() => blocosAtivos.flatMap(b => b.itens.filter(i => selecionados.has(i.id)).map(i => ({ ...i, blocoId: b.id, blocoTitulo: b.titulo, blocoFonte: b.fonte }))), [blocosAtivos, selecionados]);
   const sessaoItems = selectedFlat.filter(i => i.escopo === "sessao");
@@ -381,6 +479,7 @@ export default function App() {
           {itemMenu(FolderOpen, "Experimentos do time", () => setShowSaves(true), { extra: cloudList.length > 0 && <span className="bg-amber-400 text-blue-950 text-[11px] font-bold rounded-full min-w-5 h-5 px-1.5 flex items-center justify-center">{cloudList.length}</span> })}
           {itemMenu(FunctionSquare, "Analisar dados", () => setShowAnalise(true))}
           {itemMenu(RotateCcw, "Novo rascunho", resetForm)}
+          {gestorMembros && itemMenu(UserPlus, "Membros do projeto", () => setShowMembros(true), { extra: <span className="text-xs text-slate-400">{membros.length}</span> })}
           {deferred && itemMenu(DownloadCloud, "Instalar app", installApp)}
         </nav>
         <div className="border-t border-slate-100 py-2" style={{ paddingBottom: "calc(0.5rem + env(safe-area-inset-bottom, 0px))" }}>
@@ -436,9 +535,22 @@ export default function App() {
         {/* ETAPA 1 — SOBRE: configuração do ensaio e montagem do checklist */}
         {step === 1 && (<div className="space-y-6">
           <section className="bg-white rounded-xl border border-slate-200 p-4">
+            <h2 className="text-sm font-semibold text-slate-500 uppercase tracking-wide mb-3">Equipe</h2>
+            <div className="inline-flex flex-wrap rounded-lg border border-slate-200 p-0.5 bg-slate-50 mb-1">
+              {EQUIPES.map(eq => {
+                const ativa = equipeDaCategoria(categoriaAtiva) === eq.id;
+                const primeira = CATEGORIAS.find(c => c.equipe === eq.id && !c.oculta);
+                return (<button key={eq.id} disabled={!primeira} onClick={() => primeira && !ativa && setCategoriaAtiva(primeira.id)}
+                  title={primeira ? eq.descricao : "Checklist desta equipe em preparação"}
+                  className={`px-3 py-1.5 text-sm font-medium rounded-md transition ${ativa ? "bg-blue-700 text-white shadow" : primeira ? "text-slate-600 hover:bg-slate-100" : "text-slate-400 cursor-not-allowed"}`}>
+                  {eq.label}{!primeira && <span className="ml-1.5 text-[10px] font-semibold uppercase tracking-wide">em breve</span>}
+                </button>);
+              })}
+            </div>
+            <p className="text-xs text-slate-500 mb-4">{equipeMeta(equipeDaCategoria(categoriaAtiva)).descricao}</p>
             <h2 className="text-sm font-semibold text-slate-500 uppercase tracking-wide mb-3">Categoria do experimento</h2>
-            <div className="grid sm:grid-cols-3 gap-2">
-              {CATEGORIAS.map(cat => {
+            <div className="grid sm:grid-cols-2 gap-2">
+              {CATEGORIAS.filter(cat => cat.equipe === equipeDaCategoria(categoriaAtiva) && (!cat.oculta || cat.id === categoriaAtiva)).map(cat => {
                 const Icone = ICONES_CATEGORIA[cat.icone] || Waves;
                 const ativo = categoriaAtiva === cat.id;
                 return (<button key={cat.id} onClick={() => setCategoriaAtiva(cat.id)}
@@ -484,12 +596,47 @@ export default function App() {
             <input id="campo-nome-experimento" value={meta.nome} onChange={e => { setMeta({ ...meta, nome: e.target.value }); if (e.target.value.trim()) setNomeFaltando(false); }} placeholder="ex.: Resposta do casco ao pouso — série 1" className={`w-full mt-1 px-2 py-1.5 text-sm border rounded outline-none focus:border-blue-400 ${nomeFaltando && !meta.nome.trim() ? "border-rose-400 bg-rose-50/40" : "border-slate-200"}`} />
             <p className={`text-xs mt-1 mb-3 ${nomeFaltando && !meta.nome.trim() ? "text-rose-600" : "text-slate-400"}`}>Obrigatório para salvar. Também é o nome da pasta do experimento no Google Drive.</p>
             <label className="text-xs text-slate-500 font-medium">O que você vai fazer e por quê</label>
-            <textarea value={meta.descricao} onChange={e => setMeta({ ...meta, descricao: e.target.value })} placeholder="ex.: Medir como o casco reage ao pousar na água em diferentes velocidades verticais, para caracterizar o impacto do pouso." className="w-full mt-1 mb-3 px-2 py-1.5 text-sm border border-slate-200 rounded outline-none focus:border-blue-400 h-20" />
+            <textarea id="campo-descricao" value={meta.descricao} onChange={e => setMeta({ ...meta, descricao: e.target.value })} placeholder="ex.: Medir como o casco reage ao pousar na água em diferentes velocidades verticais, para caracterizar o impacto do pouso." className="w-full mt-1 mb-3 px-2 py-1.5 text-sm border border-slate-200 rounded outline-none focus:border-blue-400 h-20" />
             <div className="grid sm:grid-cols-2 gap-3">
               <div><label className="text-xs text-slate-500">Responsável</label><input value={meta.responsavel} onChange={e => setMeta({ ...meta, responsavel: e.target.value })} className="w-full mt-1 px-2 py-1.5 text-sm border border-slate-200 rounded outline-none focus:border-blue-400" /></div>
-              <div><label className="text-xs text-slate-500">Data do ensaio</label><input type="date" value={meta.data} onChange={e => setMeta({ ...meta, data: e.target.value })} className="w-full mt-1 px-2 py-1.5 text-sm border border-slate-200 rounded outline-none focus:border-blue-400" /></div>
+              <div className="grid grid-cols-[1fr_auto_auto] gap-2">
+                <div><label className="text-xs text-slate-500">Data do ensaio</label><input id="campo-data" type="date" value={meta.data} onChange={e => setMeta({ ...meta, data: e.target.value })} className="w-full mt-1 px-2 py-1.5 text-sm border border-slate-200 rounded outline-none focus:border-blue-400" /></div>
+                <div><label className="text-xs text-slate-500">Início</label><input id="campo-hora" type="time" value={meta.horaInicio || ""} onChange={e => setMeta({ ...meta, horaInicio: e.target.value })} className="w-full mt-1 px-2 py-1.5 text-sm border border-slate-200 rounded outline-none focus:border-blue-400" /></div>
+                <div><label className="text-xs text-slate-500">Duração</label><select value={meta.duracaoMin || DURACAO_PADRAO_MIN} onChange={e => setMeta({ ...meta, duracaoMin: Number(e.target.value) })} className="w-full mt-1 px-2 py-1.5 text-sm border border-slate-200 rounded bg-white outline-none focus:border-blue-400">{[30, 60, 90, 120, 180, 240, 360, 480].map(m => <option key={m} value={m}>{m < 60 ? `${m} min` : `${m / 60} h`.replace(".5 h", " h 30")}</option>)}</select></div>
+              </div>
               <div><label className="text-xs text-slate-500">Equipamento / veículo</label><input value={meta.equipamento} onChange={e => setMeta({ ...meta, equipamento: e.target.value })} placeholder="ex.: Hydrone v2" className="w-full mt-1 px-2 py-1.5 text-sm border border-slate-200 rounded outline-none focus:border-blue-400" /></div>
-              <div><label className="text-xs text-slate-500">Local</label><input value={meta.local} onChange={e => setMeta({ ...meta, local: e.target.value })} placeholder="ex.: tanque Nautec" className="w-full mt-1 px-2 py-1.5 text-sm border border-slate-200 rounded outline-none focus:border-blue-400" /></div>
+              <div><label className="text-xs text-slate-500">Local</label><input id="campo-local" value={meta.local} onChange={e => setMeta({ ...meta, local: e.target.value })} placeholder="ex.: tanque Nautec" className="w-full mt-1 px-2 py-1.5 text-sm border border-slate-200 rounded outline-none focus:border-blue-400" /></div>
+            </div>
+            <label className="block text-xs text-slate-500 mt-3">Para quem for acompanhar <span className="text-slate-400">(opcional, vai no aviso)</span></label>
+            <textarea value={meta.orientacoes || ""} onChange={e => setMeta({ ...meta, orientacoes: e.target.value })} placeholder="ex.: ponto de encontro na rampa do NAUTEC; trazer calçado fechado; não ficar a menos de 5 m durante o armamento." className="w-full mt-1 px-2 py-1.5 text-sm border border-slate-200 rounded outline-none focus:border-blue-400 h-16" />
+          </section>
+
+          <section id="secao-convite" className={`rounded-2xl border-2 overflow-hidden shadow-sm ${avisoAtual && !avisoDesatualizado ? "border-emerald-300 bg-emerald-50" : "border-red-200 bg-white"}`}>
+            <div className={`px-4 py-3 flex items-center gap-3 text-white ${avisoAtual && !avisoDesatualizado ? "bg-emerald-600" : "bg-gradient-to-r from-[#12185a] via-[#1e1b78] to-[#3a3ad8]"}`}>
+              <span className="w-10 h-10 rounded-full bg-white/15 flex items-center justify-center shrink-0">{avisoAtual && !avisoDesatualizado ? <CheckCircle2 size={22} /> : <Megaphone size={22} />}</span>
+              <div className="min-w-0">
+                <h2 className="font-titulo text-lg sm:text-xl leading-tight">{avisoAtual && !avisoDesatualizado ? "Convite enviado aos membros" : "Convidar os membros para acompanhar"}</h2>
+                <p className="text-xs text-white/80">{avisoAtual && !avisoDesatualizado ? `${avisoAtual.convidados} pessoas avisadas${avisoAtual.enviadoEm ? ` em ${quandoFoi(avisoAtual.enviadoEm)}` : ""} por ${avisoAtual.publicadoPor}` : `Antes do ensaio · vai para ${convidadosAviso.length || "os"} membros do projeto por e-mail e Google Agenda`}</p>
+              </div>
+            </div>
+            <div className="p-4 space-y-3">
+              {!avisoAtual && <p className="text-sm text-slate-600">Avise o time de onde, quando e o que vai ser feito, para quem quiser ir assistir. Cada pessoa recebe um e-mail e o ensaio aparece na agenda dela; ninguém vê o e-mail dos outros.</p>}
+              {avisoAtual && avisoDesatualizado && <p className="text-sm text-amber-800 bg-amber-50 border border-amber-200 rounded-lg px-3 py-2 flex gap-2"><AlertTriangle size={16} className="shrink-0 mt-0.5" /> Local, data, horário ou descrição mudaram depois do convite. Envie a atualização para ninguém ir no lugar ou hora errados.</p>}
+              {(!avisoAtual || avisoDesatualizado) && (<>
+                <div className="flex flex-wrap gap-1.5">
+                  {CAMPOS_CONVITE.map(([rotulo, id]) => { const falta = camposFaltando.includes(rotulo); return (
+                    <button key={id} type="button" onClick={() => { const el = document.getElementById(id); el?.scrollIntoView({ behavior: "smooth", block: "center" }); el?.focus(); }}
+                      className={`text-xs font-medium rounded-full px-2.5 py-1 border flex items-center gap-1 ${falta ? "border-rose-200 bg-rose-50 text-rose-700 hover:bg-rose-100" : "border-emerald-200 bg-emerald-50 text-emerald-700"}`}>
+                      {falta ? <Circle size={11} /> : <CheckCircle2 size={11} />} {rotulo}
+                    </button>); })}
+                </div>
+                <button onClick={abrirAviso} disabled={readOnly || busy}
+                  className={`w-full font-titulo text-lg py-3.5 rounded-xl flex items-center justify-center gap-2 transition shadow ${camposFaltando.length ? "bg-slate-200 text-slate-500" : "bg-red-600 hover:bg-red-700 text-white"} disabled:opacity-50`}>
+                  <Send size={20} /> {avisoAtual ? "Enviar atualização para os membros" : "Enviar convite para os membros"}
+                </button>
+                {camposFaltando.length > 0 && <p className="text-xs text-slate-500 text-center -mt-1">Preencha os campos em vermelho acima para liberar o envio (toque num deles para ir até o campo).</p>}
+              </>)}
+              {avisoAtual && !avisoDesatualizado && avisoAtual.link && !avisoDeOutraPessoa && <a href={avisoAtual.link} target="_blank" rel="noreferrer" className="text-sm text-blue-700 font-medium inline-flex items-center gap-1">Ver o convite na agenda <ExternalLink size={13} /></a>}
             </div>
           </section>
 
@@ -553,6 +700,15 @@ export default function App() {
             <button onClick={() => setStep(1)} className="text-sm text-slate-500 hover:text-slate-700 flex items-center gap-1"><ArrowLeft size={14} /> Sobre</button>
             <button onClick={() => setStep(1)} title="Trocar modo do ensaio" className="text-xs font-semibold text-slate-600 bg-slate-100 border border-slate-200 hover:bg-slate-200 rounded-full px-2.5 py-1">{resumoModoFases(categoriaAtiva, meta)}</button>
           </div>
+
+          {(!avisoAtual || avisoDesatualizado) && !readOnly && (
+            <button onClick={() => { setStep(1); setTimeout(() => document.getElementById("secao-convite")?.scrollIntoView({ behavior: "smooth", block: "center" }), 50); }}
+              className="w-full flex items-center gap-3 text-left bg-red-50 border border-red-200 hover:bg-red-100 rounded-xl px-4 py-3 transition">
+              <Megaphone size={20} className="text-red-600 shrink-0" />
+              <span className="flex-1 text-sm text-red-900"><b>{avisoAtual ? "O convite está desatualizado." : "Os membros ainda não foram convidados."}</b> Envie antes do ensaio, para quem quiser acompanhar saber onde e quando vai ser.</span>
+              <span className="text-sm font-semibold text-red-700 whitespace-nowrap">Enviar convite →</span>
+            </button>
+          )}
 
           {/* Pré-check de estanqueidade, feito no local antes da água — por isso fica
               na etapa de campo. Reprovar sinaliza, mas não bloqueia. */}
@@ -739,6 +895,7 @@ export default function App() {
                       vácuo: {ROTULO_STATUS[x.statusEstanqueidade]}
                     </span>
                   )}
+                  {x.aviso && <span title={`Aviso enviado a ${x.aviso.convidados} pessoas`} className="inline-flex items-center gap-1 text-[10px] font-semibold text-emerald-700 bg-emerald-50 border border-emerald-200 rounded-full px-2 py-0.5"><Megaphone size={10} /> planejado{x.aviso.data ? ` · ${dataBr(x.aviso.data)}` : ""}{x.aviso.horaInicio ? ` ${x.aviso.horaInicio}` : ""}</span>}
                   {x.data && <span className="text-[10px] text-slate-400">{x.data}</span>}
                   {x.responsavel && <span className="text-[10px] text-slate-400">· {x.responsavel}</span>}
                 </div>
@@ -751,6 +908,46 @@ export default function App() {
       </div></div>)}
 
       {showSaveDlg && (<div className="fixed inset-0 bg-black/40 flex items-center justify-center p-4 z-50" onClick={() => setShowSaveDlg(false)}><div className="bg-white rounded-2xl shadow-xl w-full max-w-sm p-5" onClick={e => e.stopPropagation()}><h3 className="font-bold text-slate-800 mb-1">Salvar experimento</h3><p className="text-xs text-slate-500 mb-3">O nome é obrigatório: identifica o experimento na lista do time e vira o nome da pasta dele no Google Drive.</p><input autoFocus value={saveTitle} onChange={e => setSaveTitle(e.target.value)} onKeyDown={e => e.key === "Enter" && saveTitle.trim() && persist(saveTitle)} placeholder="Nome do experimento" className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg outline-none focus:border-blue-400" autoFocus /><div className="flex gap-2 mt-4"><button onClick={() => setShowSaveDlg(false)} className="flex-1 text-sm py-2 rounded-lg border border-slate-200 text-slate-600">Cancelar</button><button onClick={() => persist(saveTitle)} disabled={busy || !saveTitle.trim()} className="flex-1 text-sm py-2 rounded-lg bg-blue-700 hover:bg-blue-800 disabled:opacity-60 text-white font-semibold">Salvar</button></div></div></div>)}
+
+      {showAviso && previaAviso && (<div className="fixed inset-0 bg-black/40 flex items-center justify-center p-4 z-50" onClick={() => !publicandoAviso && setShowAviso(false)}><div className="bg-white rounded-2xl shadow-xl w-full max-w-lg p-5 max-h-[88vh] flex flex-col" onClick={e => e.stopPropagation()}>
+        <div className="flex items-center justify-between mb-1"><h3 className="font-bold text-slate-800 flex items-center gap-2"><Megaphone size={18} className="text-blue-700" /> {avisoAtual ? "Enviar atualização do convite" : "Enviar convite para os membros"}</h3><button onClick={() => setShowAviso(false)} disabled={publicandoAviso} className="text-slate-400 hover:text-slate-600"><X size={18} /></button></div>
+        <p className="text-xs text-slate-500 mb-3">Vai como convite da sua agenda Google para <b>{convidadosAviso.length} membros do projeto</b>. Ninguém vê o e-mail dos outros convidados. {avisoAtual ? "Quem já recebeu ganha um e-mail com a mudança." : "Na primeira vez o Google pede para liberar o acesso à agenda: marque a caixa do Google Agenda."}</p>
+        <div className="border border-slate-200 rounded-lg overflow-auto text-sm">
+          <div className="bg-slate-50 px-3 py-2 border-b border-slate-200"><div className="font-semibold text-slate-800">{previaAviso.titulo}</div><div className="text-xs text-slate-500">{previaAviso.local}</div></div>
+          <pre className="px-3 py-2 whitespace-pre-wrap font-sans text-slate-700 text-[13px]">{previaAviso.texto}</pre>
+        </div>
+        {/* Envio de teste: só para admins (custom claim ou role "admin" no perfil). */}
+        {gestorMembros && (<>
+        <div className="mt-3 rounded-lg border border-dashed border-slate-300 bg-slate-50 p-3">
+          <div className="text-xs font-semibold text-slate-600 mb-1">Testar antes (só um destinatário)</div>
+          <p className="text-[11px] text-slate-500 mb-2">Manda este mesmo convite, marcado [TESTE], só para o e-mail abaixo. Os membros não recebem nada e o experimento não fica como avisado. Use um endereço diferente do seu: o Google não manda e-mail para quem cria o evento, só o põe na agenda.</p>
+          <div className="flex gap-2">
+            <input type="email" value={emailTeste} onChange={e => { setEmailTeste(e.target.value); setTesteEnviado(null); }} onKeyDown={e => e.key === "Enter" && enviarTeste()} placeholder="outro e-mail seu ou de um colega" className="flex-1 min-w-0 px-2 py-1.5 text-sm border border-slate-200 rounded bg-white outline-none focus:border-blue-400" />
+            <button onClick={enviarTeste} disabled={!emailTesteValido || enviandoTeste || publicandoAviso} className="text-sm px-3 py-1.5 rounded-lg border border-blue-300 bg-white text-blue-700 hover:bg-blue-50 disabled:opacity-50 font-medium flex items-center gap-1.5 whitespace-nowrap">{enviandoTeste ? <Loader2 size={14} className="animate-spin" /> : <Send size={14} />} Enviar teste</button>
+          </div>
+          {testeEnviado && <p className="text-xs text-emerald-700 mt-2 flex items-center gap-1.5 flex-wrap"><CheckCircle2 size={13} /> Teste enviado para {testeEnviado.email}.{testeEnviado.link && <a href={testeEnviado.link} target="_blank" rel="noreferrer" className="text-blue-700 font-medium inline-flex items-center gap-0.5">ver na sua agenda <ExternalLink size={11} /></a>} Depois de conferir, apague o evento de teste da sua agenda.</p>}
+        </div>
+        </>)}
+        <div className="flex gap-2 mt-4"><button onClick={() => setShowAviso(false)} disabled={publicandoAviso} className="flex-1 text-sm py-2 rounded-lg border border-slate-200 text-slate-600">Cancelar</button><button onClick={publicarAviso} disabled={publicandoAviso || enviandoTeste} className="flex-1 text-sm py-2 rounded-lg bg-blue-700 hover:bg-blue-800 disabled:opacity-60 text-white font-semibold flex items-center justify-center gap-1.5">{publicandoAviso ? <><Loader2 size={15} className="animate-spin" /> Enviando…</> : <>{avisoAtual ? "Enviar atualização" : `Enviar convite a ${convidadosAviso.length} membros`}</>}</button></div>
+      </div></div>)}
+
+      {showMembros && (<div className="fixed inset-0 bg-black/40 flex items-center justify-center p-4 z-50" onClick={() => setShowMembros(false)}><div className="bg-white rounded-2xl shadow-xl w-full max-w-lg p-5 max-h-[88vh] flex flex-col" onClick={e => e.stopPropagation()}>
+        <div className="flex items-center justify-between mb-1"><h3 className="font-bold text-slate-800 flex items-center gap-2"><UserPlus size={18} className="text-blue-700" /> Membros do projeto ({membros.length})</h3><button onClick={() => setShowMembros(false)} className="text-slate-400 hover:text-slate-600"><X size={18} /></button></div>
+        <p className="text-xs text-slate-500 mb-3">Quem recebe o aviso de ensaio planejado. Cole a lista como ela sai do Gmail (<span className="font-mono">Nome &lt;email&gt;, email, …</span>); quem já está na lista só tem o nome atualizado.</p>
+        <textarea value={listaColada} onChange={e => setListaColada(e.target.value)} placeholder={"Fulano <fulano@gmail.com>,\nciclano@ifsul.edu.br"} className="w-full h-24 p-2 text-sm font-mono border border-slate-200 rounded-lg outline-none focus:border-blue-400" />
+        <div className="flex items-center justify-between gap-2 mt-2 mb-3">
+          <span className="text-xs text-slate-500">{listaColada.trim() ? `${lidosDaLista.length} e-mails reconhecidos${lidosDaLista.filter(m => !membros.some(x => x.email === m.email)).length ? `, ${lidosDaLista.filter(m => !membros.some(x => x.email === m.email)).length} novos` : ""}` : ""}</span>
+          <button onClick={salvarMembrosColados} disabled={!lidosDaLista.length} className="text-sm bg-blue-700 hover:bg-blue-800 disabled:opacity-50 text-white px-3 py-1.5 rounded-lg font-medium">Adicionar à lista</button>
+        </div>
+        {erroMembros && <p className="text-xs bg-amber-50 text-amber-800 rounded-lg px-3 py-2 mb-2 flex gap-1.5"><AlertTriangle size={14} className="mt-0.5 shrink-0" />O Firestore recusou a leitura da lista ({erroMembros}). Confira se as regras novas foram publicadas: <span className="font-mono">firebase deploy --only firestore:rules</span>.</p>}
+        <ul className="overflow-auto divide-y divide-slate-100 border border-slate-200 rounded-lg">
+          {membros.length === 0 && <li className="text-sm text-slate-500 p-4 text-center">Nenhum membro ainda.</li>}
+          {membros.map(m => (<li key={m.email} className="flex items-center gap-2 px-3 py-1.5">
+            <div className="flex-1 min-w-0"><div className="text-sm text-slate-800 truncate">{m.nome || m.email}</div>{m.nome && <div className="text-xs text-slate-400 truncate">{m.email}</div>}</div>
+            <button onClick={() => tirarMembro(m)} aria-label={`Tirar ${m.nome || m.email} da lista`} className="text-slate-300 hover:text-rose-500 p-1"><Trash2 size={14} /></button>
+          </li>))}
+        </ul>
+      </div></div>)}
 
       {toast && <div className="fixed bottom-4 left-1/2 -translate-x-1/2 bg-slate-800 text-white text-sm px-4 py-2 rounded-lg shadow-lg z-50">{toast}</div>}
     </div>

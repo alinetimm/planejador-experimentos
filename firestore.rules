@@ -18,6 +18,25 @@ service cloud.firestore {
       return admin() || e.ownerId == eu() || (e.editors is list && eu() in e.editors);
     }
 
+    // Admin por perfil: `role: "admin"` em profiles/{uid}, editável só pelo console
+    // do Firebase (o cliente não muda `role`). Vale para a lista de membros.
+    function gestor() {
+      return admin() || (autenticado()
+        && get(/databases/$(database)/documents/profiles/$(eu())).data.role == "admin");
+    }
+    function membro() {
+      return autenticado() && request.auth.token.email is string
+        && exists(/databases/$(database)/documents/membros/$(request.auth.token.email.lower()));
+    }
+
+    // Lista de quem recebe o aviso de ensaio planejado. Tem e-mails pessoais:
+    // só membros e gestores leem; só gestores escrevem.
+    match /membros/{email} {
+      allow read: if gestor() || membro();
+      allow create, update: if gestor() && request.resource.data.email == email;
+      allow delete: if gestor();
+    }
+
     match /profiles/{uid} {
       allow read: if autenticado();
       allow create: if autenticado() && uid == eu()
